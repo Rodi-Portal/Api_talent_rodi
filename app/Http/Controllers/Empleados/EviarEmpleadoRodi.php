@@ -280,7 +280,7 @@ class EviarEmpleadoRodi extends Controller
                 'employee_id' => $empleado->id,
                 'name' => $request->name,
                 'id_opcion' => $request->opcion ?? null,
-                'descripcion' => $request->descripcion,
+                'description' => $request->input('description', $request->input('descripcion')),
                 'expiry_date' => $request->expiry_date,
                 'expiry_reminder' => $request->expiryReminder,
                 'id_candidato' => $idCandidato,
