@@ -2470,3 +2470,6 @@ Route::prefix('integraciones/crol')
         )->whereNumber('id');
 
     });
+
+// Configuracion de empleados: vacaciones y festivos.
+require __DIR__ . '/empleados_configuracion.php';
