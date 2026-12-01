@@ -32,6 +32,26 @@ class DocumentOptionController extends Controller
         private AuditoriaService $auditoria
     ) {}
 
+    private function authorizeExamCatalog(Request $request, array $actions): void
+    {
+        $administrator = $request->user();
+        if (! $administrator instanceof AdministradorAuth) {
+            abort(403, 'Token administrativo no valido.');
+        }
+
+        foreach ($actions as $action) {
+            if ($this->permissions->canAdminGlobal(
+                (int) $administrator->id,
+                (int) $administrator->id_rol,
+                'empleados.expediente.bgv_examenes.' . $action
+            )) {
+                return;
+            }
+        }
+
+        abort(403, 'No tienes permiso para gestionar el catalogo de examenes.');
+    }
+
     public function getExamsByEmployeeId(
         Request $request,
         $employeeId
@@ -314,6 +334,11 @@ class DocumentOptionController extends Controller
     {
         $id_portal = $request->input('id_portal');
         $tabla     = $request->input('tabla');
+
+        if ($tabla === '_examEmpleado') {
+            $this->authorizeExamCatalog($request, ['editar']);
+            $id_portal = (int) $request->user()->id_portal;
+        }
         $opciones  = $request->input('opciones', []); // array de opciones con id y name
 
         Log::info('Guardando opciones', ['tabla' => $tabla, 'id_portal' => $id_portal, 'opciones' => $opciones]);
@@ -370,6 +395,10 @@ class DocumentOptionController extends Controller
         $id    = $request->input('id');
         $tabla = $request->input('tabla');
 
+        if ($tabla === '_examEmpleado') {
+            $this->authorizeExamCatalog($request, ['editar']);
+        }
+
         $model = match ($tabla) {
             '_documentEmpleado' => DocumentOption::class,
             '_examEmpleado'     => ExamOption::class,
@@ -381,7 +410,11 @@ class DocumentOptionController extends Controller
             return response()->json(['error' => 'Tabla no válida'], 400);
         }
 
-        $opcion = $model::find($id);
+        $opcion = $tabla === '_examEmpleado'
+            ? $model::query()->where(function ($q) use ($request) {
+                $q->where('id_portal', (int) $request->user()->id_portal)->orWhereNull('id_portal');
+            })->find($id)
+            : $model::find($id);
 
         if (! $opcion) {
             return response()->json(['error' => 'Opción no encontrada'], 404);
@@ -397,6 +430,11 @@ class DocumentOptionController extends Controller
         // Verificar si se recibió id_portal
         $id_portal = $request->input('id_portal');
         $tabla     = $request->input('tabla');
+
+        if ($tabla === '_examEmpleado') {
+            $this->authorizeExamCatalog($request, ['ver', 'subir', 'editar']);
+            $id_portal = (int) $request->user()->id_portal;
+        }
         Log::info('📥 Tabla recibida:', ['tabla' => $tabla]);
 
         // Determinar el modelo a utilizar
@@ -1243,7 +1281,7 @@ class DocumentOptionController extends Controller
         $documentos = $query->get();
         // Verificar si se encontraron documentos
         if ($documentos->isEmpty()) {
-            return response()->json(['message' => 'No se encontraron documentos para el empleado.'], 404);
+            return response()->json(['documentos' => []], 200);
         }
 
         // Mapear los documentos para incluir el nombre de la opción
@@ -1796,14 +1834,24 @@ class DocumentOptionController extends Controller
             'status'          => ['nullable', 'integer'],
         ]);
 
-        // Buscar en modelos posibles (sin carpeta)
-        $document = \App\Models\ExamEmpleado::find($id) ?? \App\Models\DocumentEmpleado::find($id) ?? \App\Models\CursoEmpleado::find($id);
+        // Esta ruta es utilizada para actualizar vencimientos de examenes.
+        $administrator = $request->user();
+        if (! $administrator instanceof AdministradorAuth) {
+            abort(403, 'Token administrativo no valido.');
+        }
+
+        $document = ExamEmpleado::query()->where('status', '!=', 999)->find($id);
 
         if (! $document) {
             return response()->json([
                 'message' => 'Documento no encontrado',
             ], 404);
         }
+
+        $this->employeeScope->authorizeEmployee(
+            $administrator,
+            (int) $document->employee_id
+        );
 
         // Actualizar SOLO lo necesario
         if (array_key_exists('expiry_date', $data)) {
@@ -1886,6 +1934,20 @@ class DocumentOptionController extends Controller
         $entidadTipo = $source['entidad_tipo'];
         $documentId  = (int) $data['id'];
 
+        if (! $this->permissions->canAdminGlobal(
+            (int) $administrator->id,
+            (int) $administrator->id_rol,
+            $permission
+        )) {
+            return response()->json([
+                'status'     => false,
+                'code'       => 'PERMISSION_DENIED',
+                'message'    =>
+                'No tienes permiso para eliminar este archivo.',
+                'permission' => $permission,
+            ], 403);
+        }
+
         /** @var \Illuminate\Database\Eloquent\Model|null $document */
         $document = $modelClass::query()->find($documentId);
 
@@ -1927,19 +1989,6 @@ class DocumentOptionController extends Controller
             (int) $document->employee_id
         );
 
-        if (! $this->permissions->canAdminGlobal(
-            (int) $administrator->id,
-            (int) $administrator->id_rol,
-            $permission
-        )) {
-            return response()->json([
-                'status'     => false,
-                'code'       => 'PERMISSION_DENIED',
-                'message'    =>
-                'No tienes permiso para eliminar este archivo.',
-                'permission' => $permission,
-            ], 403);
-        }
 
         /*
      * La referencia física siempre procede de la BD.

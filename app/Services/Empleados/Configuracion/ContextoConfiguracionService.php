@@ -55,9 +55,9 @@ class ContextoConfiguracionService
     }
 
     public function audit(Request $request, array $ctx, string $module, string $entity,
-        int $id, string $action, ?array $before, ?array $after): void
+        int $id, string $action, ?array $before, ?array $after, bool $required = false): void
     {
-        $this->auditoria->registrar([
+        $event = $this->auditoria->registrar([
             'id_portal' => $ctx['portal'], 'id_cliente' => $ctx['client'],
             'actor_tipo' => 'administrador', 'actor_id' => $ctx['actor'],
             'actor_nombre' => $ctx['actor_name'], 'modulo' => $module,
@@ -65,5 +65,11 @@ class ContextoConfiguracionService
             'resultado' => 'exitoso', 'descripcion' => $action,
             'datos_anteriores' => $before, 'datos_nuevos' => $after,
         ], $request);
+
+        if ($required && $event === null) {
+            throw new \RuntimeException(
+                'No se pudo registrar la auditoria obligatoria.'
+            );
+        }
     }
 }

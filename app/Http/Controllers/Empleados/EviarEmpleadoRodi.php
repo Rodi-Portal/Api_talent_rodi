@@ -3,6 +3,8 @@ namespace App\Http\Controllers\Empleados;
 
 use App\Http\Controllers\Controller;
 use App\Models\CatDocumentoRequerimiento;
+use App\Models\Auth\AdministradorAuth;
+use App\Services\Auth\AdminEmployeeScopeService;
 use App\Models\Empleado;
 use App\Models\ClienteTalent;
 use App\Models\ExamEmpleado;
@@ -19,27 +21,25 @@ class EviarEmpleadoRodi extends Controller
 
     public function registrarCandidato(Request $request)
     {
-        $id_empleado = $request->id_empleado;
+        $administrator = $request->user();
+        if (! $administrator instanceof AdministradorAuth) {
+            abort(403, 'Token administrativo no valido.');
+        }
+
+        $data = $request->validate([
+            'id_empleado' => ['required', 'integer', 'min:1'],
+        ]);
+        $id_empleado = (int) $data['id_empleado'];
+        $empleado = app(AdminEmployeeScopeService::class)->authorizeEmployee(
+            $administrator,
+            $id_empleado
+        );
+        $empleado->load('domicilioEmpleado');
+
         $frases_permitidas = [
             'General Nacional',
             'Laborales Nacional',
         ];
-
-        $empleado = Empleado::with('domicilioEmpleado')
-            ->where('id', $id_empleado)
-            ->first();
-
-        if (! $empleado) {
-            Log::warning(
-                'Employee not found with id_empleado:',
-                ['id_empleado' => $id_empleado]
-            );
-
-            return response()->json([
-                'codigo' => 0,
-                'msg' => 'Could not register the candidate, please try again later',
-            ], 500);
-        }
 
         $domicilio = $empleado->domicilioEmpleado;
 
@@ -54,7 +54,7 @@ class EviarEmpleadoRodi extends Controller
 
         $nombre = ClienteTalent::where(
             'id',
-            $request->id_cliente_talent
+            $empleado->id_cliente
         )->pluck('nombre')->first();
 
         $fechaHoy = $this->getCurrentDateTime();
@@ -84,12 +84,12 @@ class EviarEmpleadoRodi extends Controller
         ];
 
         $sync = [
-            'id_cliente_talent' => $request->id_cliente_talent ?? null,
+            'id_cliente_talent' => (int) $empleado->id_cliente,
             'id_aspirante_talent' => $request->id_aspirante_talent ?? null,
             'id_empleado_talent' => $empleado->id ?? null,
             'nombre_cliente_talent' =>
-                $request->nombre_cliente_talent ?? $nombre,
-            'id_portal' => $request->id_portal,
+                $nombre,
+            'id_portal' => (int) $administrator->id_portal,
             'id_puesto_talent' => $request->id_puesto_talent ?? null,
             'creacion' => $fechaHoy,
             'edicion' => $fechaHoy,

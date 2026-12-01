@@ -8,12 +8,10 @@ use Maatwebsite\Excel\Concerns\WithHeadingRow;
 
 class MedicalInfoImport implements ToCollection, WithHeadingRow
 {
-    protected $idCliente;
-
-    public function __construct($idCliente)
-    {
-        $this->idCliente = $idCliente;
-    }
+    public function __construct(
+        private int $idCliente,
+        private int $idPortal
+    ) {}
     public function collection(Collection $rows): void
     {
         if ($rows->isEmpty()) {
@@ -54,13 +52,18 @@ class MedicalInfoImport implements ToCollection, WithHeadingRow
 
         foreach ($rows as $row) {
             $idEmpleado = $row['id'] ?? null;
-            if (! $idEmpleado) {
+            if ($idEmpleado === null || $idEmpleado === '') {
                 continue;
             }
+            if (filter_var($idEmpleado, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
+                throw new \Exception('El archivo contiene un ID de empleado no válido.');
+            }
+            $idEmpleado = (int) $idEmpleado;
 // Validar que el empleado pertenezca al cliente
             $empleado = DB::connection('portal_main')
                 ->table('empleados')
                 ->where('id', $idEmpleado)
+                ->where('id_portal', $this->idPortal)
                 ->where('id_cliente', $this->idCliente)
                 ->first();
 

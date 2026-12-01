@@ -4,13 +4,22 @@ namespace App\Http\Controllers\Empleados;
 use App\Http\Controllers\Controller;
 use App\Models\MedicalInfo;
 use Illuminate\Http\Request;
-use App\Models\Empleado;
+use App\Models\Auth\AdministradorAuth;
+use App\Services\Auth\AdminEmployeeScopeService;
 
 class MedicalInfoController extends Controller
 {
     // Método para actualizar la información médica
     public function upsert(Request $request, int $empleadoId)
     {
+        $administrator = $request->user();
+        abort_unless($administrator instanceof AdministradorAuth, 403);
+
+        $emp = app(AdminEmployeeScopeService::class)->authorizeEmployee(
+            $administrator,
+            $empleadoId
+        );
+
         // 1) Validación (sin creacion/edicion; Eloquent las maneja)
         $validated = $request->validate([
             'peso'                    => 'nullable|numeric',
@@ -26,12 +35,6 @@ class MedicalInfoController extends Controller
             'otros_padecimientos'     => 'nullable|string|max:500',
             'otros_padecimientos2'    => 'nullable|string|max:500',
         ]);
-
-        // 2) Resuelve el empleado por PK
-        $emp = Empleado::find($empleadoId);
-        if (! $emp) {
-            return response()->json(['message' => 'Empleado no encontrado.'], 404);
-        }
 
                                                                     // 3) Upsert por FK -> empleados.id (PK)
         $mi = MedicalInfo::firstOrNew(['id_empleado' => $emp->id]); // <- SIEMPRE PK
@@ -51,9 +54,17 @@ class MedicalInfoController extends Controller
         ], 200);
     }
 
-    public function show($id_empleado)
+    public function show(Request $request, int $id_empleado)
     {
-        $medicalInfo = MedicalInfo::where('id_empleado', $id_empleado)->first();
+        $administrator = $request->user();
+        abort_unless($administrator instanceof AdministradorAuth, 403);
+
+        $employee = app(AdminEmployeeScopeService::class)->authorizeEmployee(
+            $administrator,
+            $id_empleado
+        );
+
+        $medicalInfo = MedicalInfo::where('id_empleado', $employee->id)->first();
 
         if (! $medicalInfo) {
             return response()->json(['message' => 'Medical information not found.'], 404);

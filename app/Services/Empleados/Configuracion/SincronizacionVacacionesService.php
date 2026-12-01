@@ -33,7 +33,14 @@ class SincronizacionVacacionesService
     {
         $count = $laborRows->count();
         $l = $count === 1 ? $laborRows->first() : null;
-        $hire = (string) $e->fecha_ingreso;
+        // Compatibilidad legacy: priorizar ingreso sobre creacion.
+        $legacyHire = $e->fecha_ingreso === null;
+        $hire = $legacyHire
+            ? substr((string) ($e->creacion ?? ''), 0, 10)
+            : (string) $e->fecha_ingreso;
+        $hireSource = $hire === ''
+            ? null
+            : ($legacyHire ? 'creacion' : 'fecha_ingreso');
         $calc = $this->calculo->calcular($hire, $today, (int) $p->dias_adicionales);
         $balance = $l && $l->vacaciones_disponibles !== null ? (int) $l->vacaciones_disponibles : null;
         $last = $l && $l->last_vacation_update !== null ? (int) $l->last_vacation_update : null;
@@ -53,9 +60,9 @@ class SincronizacionVacacionesService
         // Do not suggest another grant when the period is already recognized or not yet due.
         $suggested = $block === null && $target !== null && ($last === null || $last < $target) ? $grant : null;
         if ($suggested !== null && ($suggested > 2147483647 || $suggested < 0)) $suggested = null;
-        $snapshot = hash('sha256', json_encode(['sync58-non-cumulative', $e->id, $e->id_portal, $e->id_cliente, $hire, $today, $p->id, $p->version, $count, $l, $block], JSON_THROW_ON_ERROR));
+        $snapshot = hash('sha256', json_encode(['sync60-confirmed-hire', $e->id, $e->id_portal, $e->id_cliente, $hire, $hireSource, $today, $p->id, $p->version, $count, $l, $block], JSON_THROW_ON_ERROR));
         return ['id_empleado' => (int)$e->id, 'id_laboral' => $l ? (int)$l->id : null,
-            'nombre' => trim(implode(' ', array_filter([$e->nombre,$e->paterno,$e->materno]))), 'fecha_ingreso' => $hire ?: null,
+            'nombre' => trim(implode(' ', array_filter([$e->nombre,$e->paterno,$e->materno]))), 'fecha_ingreso' => $hire ?: null, 'origen_fecha_ingreso' => $hireSource,
             'antiguedad' => $calc['antiguedad'] ?? null, 'periodo' => $target, 'aniversario' => $calc['aniversario'] ?? null,
             'dias_base' => $calc['dias_base'] ?? null, 'dias_adicionales' => $calc['dias_adicionales'] ?? null,
             'dias_referencia' => $grant, 'saldo_actual' => $balance, 'saldo_sugerido' => $suggested,
@@ -93,6 +100,15 @@ class SincronizacionVacacionesService
                 $histories = $this->db()->table('vacaciones_historial')->where('id_portal',$ctx['portal'])->where('id_empleado',$eid)->lockForUpdate()->get(['periodo','tipo_movimiento']);
                 $r = $this->row($e,$labor,$p,$today,$histories);
                 abort_unless($r['bloqueo'] === null && hash_equals($r['snapshot'],$item['snapshot']),409,'El colaborador '.$eid.' cambió o está bloqueado. Recarga la lista.');
+                if (
+                    $r['origen_fecha_ingreso'] === 'creacion'
+                    && !in_array($item['fecha_legacy_guardar_confirmada'] ?? false, [true, 1, '1'], true)
+                ) {
+                    throw ValidationException::withMessages([
+                        'items' => 'Confirma el uso de la fecha de creacion del colaborador '.$eid.' como fecha real de ingreso para guardarla en el expediente.',
+                    ]);
+                }
+
                 $before = $r['saldo_actual']; $adjust = $item['decision'] === 'adjust';
                 $reason = trim((string)($item['motivo'] ?? ''));
                 if ($adjust && ($reason === '' || !isset($item['saldo_final']))) throw ValidationException::withMessages(['items'=>'El ajuste requiere saldo final entero y motivo.']);
@@ -103,6 +119,23 @@ class SincronizacionVacacionesService
                 $knownDate = $item['fecha_renovacion'] ?? null;
                 if ($knownDate !== null && ($r['periodo'] === null || !$this->calculo->fecha($knownDate) || $knownDate < $r['fecha_ingreso'] || $knownDate > $today)) throw ValidationException::withMessages(['items'=>'Fecha de renovación inválida.']);
                 $renewal = $knownDate !== null ? $knownDate.' 00:00:00' : ($r['ultimo_periodo'] === $r['periodo'] ? $r['ultima_renovacion'] : null);
+                // Regularizar exclusivamente la fecha de ingreso legacy
+                // confirmada durante esta sincronizacion.
+                if ($r['origen_fecha_ingreso'] === 'creacion') {
+                    $updated = $this->employees($ctx)
+                        ->where('id', $eid)
+                        ->whereNull('fecha_ingreso')
+                        ->update([
+                            'fecha_ingreso' => $r['fecha_ingreso'],
+                        ]);
+
+                    abort_unless(
+                        $updated === 1,
+                        409,
+                        'La fecha de ingreso cambio. Recarga la lista.'
+                    );
+                }
+
                 $changes = ['last_vacation_update'=>$r['periodo'],'last_vacation_update_at'=>$renewal,'vacation_sync_completed_at'=>$now];
                 if ($adjust) $changes['vacaciones_disponibles'] = $final;
                 $this->db()->table('laborales_empleado')->where('id',$r['id_laboral'])->where('id_empleado',$eid)->update($changes);
@@ -111,7 +144,15 @@ class SincronizacionVacacionesService
                     'dias_base'=>$r['dias_base'],'dias_adicionales'=>$r['dias_adicionales'],'saldo_anterior'=>$before,'saldo_sugerido'=>$r['saldo_sugerido'],'saldo_final'=>$final,'movimiento_neto'=>$net,
                     'ultimo_periodo_anterior'=>$r['ultimo_periodo'],'fecha_renovacion'=>$renewal,'motivo'=>$reason !== ''?$reason:null,'id_usuario'=>$ctx['actor'],'created_at'=>$now];
                 $hid = $this->db()->table('vacaciones_historial')->insertGetId($history);
-                $this->context->audit($request,$ctx,'vacaciones','vacaciones_historial',(int)$hid,'sincronizacion_aprobada', ['vacaciones_disponibles'=>$before,'last_vacation_update'=>$r['ultimo_periodo'],'last_vacation_update_at'=>$r['ultima_renovacion']],$history);
+                $auditData = $history + [
+                    'fecha_ingreso' => $r['fecha_ingreso'],
+                    'fecha_ingreso_actualizada' => $r['origen_fecha_ingreso'] === 'creacion',
+                    'fecha_ingreso_utilizada' => $r['fecha_ingreso'],
+                    'origen_fecha_ingreso' => $r['origen_fecha_ingreso'],
+                    'fecha_legacy_confirmada' => $r['origen_fecha_ingreso'] === 'creacion',
+                ];
+
+                $this->context->audit($request,$ctx,'vacaciones','vacaciones_historial',(int)$hid,'sincronizacion_aprobada', ['vacaciones_disponibles'=>$before,'last_vacation_update'=>$r['ultimo_periodo'],'last_vacation_update_at'=>$r['ultima_renovacion'],'fecha_ingreso'=>$e->fecha_ingreso],$auditData,$r['origen_fecha_ingreso'] === 'creacion');
                 $approved[] = ['id_empleado'=>$eid,'id_historial'=>$hid,'saldo_final'=>$final];
             }
             return ['aprobados'=>$approved,'total'=>count($approved)];

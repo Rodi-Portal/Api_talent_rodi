@@ -15,7 +15,7 @@ class SincronizacionVacacionesController extends Controller
         $data = $request->validate(['version'=>['required','integer','min:1'], 'items'=>['required','array','min:1','max:100'],
             'items.*.id_empleado'=>['required','integer','min:1','distinct'], 'items.*.snapshot'=>['required','regex:/^[a-f0-9]{64}$/'],
             'items.*.decision'=>['required','in:recognize,adjust'], 'items.*.saldo_final'=>['nullable','integer','min:0','max:2147483647'],
-            'items.*.motivo'=>['nullable','string','max:500'], 'items.*.fecha_renovacion'=>['nullable','date_format:Y-m-d']]);
+            'items.*.motivo'=>['nullable','string','max:500'], 'items.*.fecha_renovacion'=>['nullable','date_format:Y-m-d'], 'items.*.fecha_legacy_guardar_confirmada'=>['sometimes','boolean']]);
         return response()->json(['success'=>true,'data'=>$this->service->approve($request,$ctx,$data)]);
     }
     public function history(Request $request) {

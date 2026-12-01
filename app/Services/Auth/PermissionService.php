@@ -83,6 +83,14 @@ class PermissionService
         string $key
     ): bool {
         try {
+            // Los expedientes medico y BGV actuales solo estan habilitados en MX.
+            if (
+                PortalRegionService::requiresMexico($key)
+                && app(PortalRegionService::class)->countryForAdministrator($userId, $this->conn) !== 'MX'
+            ) {
+                return false;
+            }
+
             $permissionIsActive = $this->db()
                 ->table('auth_permission')
                 ->where('key', $key)

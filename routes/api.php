@@ -439,8 +439,16 @@ Route::middleware(['api'])->group(function () {
     // ----- opciones  documentos, examenes y cursos ---- //
 
     Route::get('/download-template', [CsvController::class, 'downloadTemplate']);                // plantilla para  carga   desde 0
-    Route::get('/download-template-medical', [CsvController::class, 'downloadTemplateMedical']); // plantilla  para   carga  y actualizacion de medical info
-    Route::post('/upload-medical-info', [CsvController::class, 'uploadMedicalInfo']);            // cargar plantilla medical info
+    Route::get('/download-template-medical', [CsvController::class, 'downloadTemplateMedical'])->middleware([
+        'auth:sanctum',
+        'admin.session',
+        'admin.permission:empleados.expediente.medica.exportar_plantilla',
+    ]); // plantilla  para   carga  y actualizacion de medical info
+    Route::post('/upload-medical-info', [CsvController::class, 'uploadMedicalInfo'])->middleware([
+        'auth:sanctum',
+        'admin.session',
+        'admin.permission:empleados.expediente.medica.carga_masiva',
+    ]);            // cargar plantilla medical info
     Route::get('/download-template-general', [CsvController::class, 'downloadTemplateGeneral']); // plantilla  para   carga  y actualizacion de general info
     Route::post('/upload-general-info', [CsvController::class, 'importGeneralInfo']);            // cargar plantilla general info  uploadLaboralesInfo
 
@@ -857,8 +865,16 @@ Route::middleware(['api'])->group(function () {
     //Ruta  para  Actualizar   un empleado   desde el formulario
     Route::put('/empleados/update', [EmpleadoController::class, 'update']);
 
-    Route::get('/medical-info/{id_empleado}', [MedicalInfoController::class, 'show']);
-    Route::put('/medical-info/{id_empleado}', [MedicalInfoController::class, 'upsert']);
+    Route::get('/medical-info/{id_empleado}', [MedicalInfoController::class, 'show'])->middleware([
+        'auth:sanctum',
+        'admin.session',
+        'admin.permission:empleados.expediente.medica.ver',
+    ]);
+    Route::put('/medical-info/{id_empleado}', [MedicalInfoController::class, 'upsert'])->middleware([
+        'auth:sanctum',
+        'admin.session',
+        'admin.permission:empleados.expediente.medica.editar',
+    ]);
 
     Route::post(
         '/documents',
@@ -900,7 +916,11 @@ Route::middleware(['api'])->group(function () {
         'admin.session',
         'admin.permission:empleados.expediente.documentos.editar,empleados.cursos.editar,empleados.expediente.bgv_examenes.editar',
     ]);
-    Route::put('documents/{id}/expiry', [DocumentOptionController::class, 'updateExpiry']);
+    Route::put('documents/{id}/expiry', [DocumentOptionController::class, 'updateExpiry'])->middleware([
+        'auth:sanctum',
+        'admin.session',
+        'admin.permission:empleados.expediente.bgv_examenes.editar',
+    ]);
 
     Route::get('/empleados/{id_empleado}/documentos', [EmpleadoController::class, 'getDocumentos']);
     //eliminar Documentos  del empleado
@@ -918,7 +938,11 @@ Route::middleware(['api'])->group(function () {
     // Traer los proyectos  disponibles  o los del cliente
     Route::get('/proyectos-historial', [ProyectosHistorialController::class, 'getproyectosPorCliente']);
 
-    Route::post('/registrar-candidato', [EviarEmpleadoRodi::class, 'registrarCandidato']);
+    Route::post('/registrar-candidato', [EviarEmpleadoRodi::class, 'registrarCandidato'])->middleware([
+        'auth:sanctum',
+        'admin.session',
+        'admin.permission:empleados.expediente.bgv_examenes.solicitar_externa',
+    ]);
 
     // para  guardar cursos
     Route::post(

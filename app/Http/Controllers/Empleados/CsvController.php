@@ -10,9 +10,12 @@ use App\Imports\EmpleadosGeneralImport;
 use App\Imports\EmpleadosImport;
 use App\Imports\EmpleadosLaboralesImport;
 use App\Imports\MedicalInfoImport;
+use App\Models\Auth\AdministradorAuth;
 use App\Models\Departamento;
 use App\Models\Empleado;
 use App\Models\PuestoEmpleado;
+use App\Services\Auth\AdminClientScopeService;
+use App\Services\Auth\AdminEmployeeScopeService;
 use App\Services\SatCatalogosService;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
@@ -195,7 +198,14 @@ class CsvController extends Controller
             return response()->json(['error' => 'ID de empleado no proporcionado'], 400);
         }
 
-        $empleado = Empleado::with('cliente')->findOrFail($empleadoId);
+        $request->validate(['empleado_id' => 'required|integer|min:1']);
+        $administrator = $request->user();
+        abort_unless($administrator instanceof AdministradorAuth, 403);
+
+        $empleado = app(AdminEmployeeScopeService::class)->authorizeEmployee(
+            $administrator,
+            (int) $empleadoId
+        );
         // Log::info('Empleado encontrado:', $empleado->toArray());
 
         $cliente = $empleado->cliente;
@@ -208,6 +218,7 @@ class CsvController extends Controller
         // Obtener empleados del mismo cliente con la información médica
         $empleados = DB::connection('portal_main')->table('empleados')
             ->leftJoin('medical_info', 'empleados.id', '=', 'medical_info.id_empleado')
+            ->where('empleados.id_portal', (int) $administrator->id_portal)
             ->where('empleados.id_cliente', $cliente->id)
             ->where('empleados.status', 1)
             ->where('empleados.eliminado', 0)
@@ -369,10 +380,21 @@ class CsvController extends Controller
         if (! $request->has('id_cliente')) {
             return response()->json(['error' => 'No esta  asociado a una sucursal refresque la  pagina  e intentelo nuevamente'], 400);
         }
-        $id_cliente = $request->input('id_cliente');
+        $request->validate(['id_cliente' => 'required|integer|min:1']);
+        $administrator = $request->user();
+        abort_unless($administrator instanceof AdministradorAuth, 403);
+
+        $clientIds = app(AdminClientScopeService::class)->authorizeRequestedClients(
+            $administrator,
+            [(int) $request->input('id_cliente')]
+        );
+        $id_cliente = (int) $clientIds[0];
+        $idPortal = (int) $administrator->id_portal;
 
         try {
-            Excel::import(new MedicalInfoImport($id_cliente), $request->file('file'));
+            DB::connection('portal_main')->transaction(function () use ($request, $id_cliente, $idPortal) {
+                Excel::import(new MedicalInfoImport($id_cliente, $idPortal), $request->file('file'));
+            });
 
             return response()->json(['message' => 'Información médica actualizada correctamente.']);
         } catch (\Exception $e) {

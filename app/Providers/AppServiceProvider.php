@@ -14,7 +14,9 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register()
     {
-        //
+        $this->app->scoped(
+            \App\Services\Auth\PortalRegionService::class
+        );
     }
 
     /**

@@ -16,6 +16,7 @@ use App\Models\FormerEmpleadoNoRecomendable;
 use App\Models\MedicalInfo;
 use App\Models\PuestoEmpleado;
 use App\Services\Auth\AdminClientScopeService;
+use App\Services\Auth\PermissionService;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -59,6 +60,18 @@ class EmpleadoController extends Controller
         $id_portal  = (int) $administrator->id_portal;
         $id_cliente = (int) $clientIds[0];
         $status     = (int) $data['status'];
+
+        $permissions = app(PermissionService::class);
+        $canViewMedical = $status !== 2 && $permissions->canAdminGlobal(
+            (int) $administrator->id,
+            (int) $administrator->id_rol,
+            'empleados.expediente.medica.ver'
+        );
+        $canViewExams = $status !== 2 && $permissions->canAdminGlobal(
+            (int) $administrator->id,
+            (int) $administrator->id_rol,
+            'empleados.expediente.bgv_examenes.ver'
+        );
 
         // Obtener todos los empleados con sus domicilios
         $empleados = Empleado::with([
@@ -127,16 +140,20 @@ class EmpleadoController extends Controller
                     ->get()
                     ->groupBy('employee_id');
 
-                $examsByEmployee = ExamEmpleado::query()
-                    ->whereIn('employee_id', $employeeIds)
-                    ->where('status', '!=', 999)
-                    ->get()
-                    ->groupBy('employee_id');
+                if ($canViewExams) {
+                    $examsByEmployee = ExamEmpleado::query()
+                        ->whereIn('employee_id', $employeeIds)
+                        ->where('status', '!=', 999)
+                        ->get()
+                        ->groupBy('employee_id');
+                }
 
-                $medicalByEmployee = MedicalInfo::query()
-                    ->whereIn('id_empleado', $employeeIds)
-                    ->get()
-                    ->groupBy('id_empleado');
+                if ($canViewMedical) {
+                    $medicalByEmployee = MedicalInfo::query()
+                        ->whereIn('id_empleado', $employeeIds)
+                        ->get()
+                        ->groupBy('id_empleado');
+                }
             }
         }
         if ($status == 2) {
@@ -292,11 +309,20 @@ class EmpleadoController extends Controller
                 }
 
                 $empleadoArray['campoExtra']      = $campoExtra;
-                $empleadoArray['statusMedico']    = $statusPadecimientos;
                 $empleadoArray['statusDocuments'] = $statusDocuments;
 
-                $empleadoArray['statusExam']      = $statusExam;
-                $empleadoArray['estadoExam']      = $estadoExam;
+                if ($canViewMedical) {
+                    $empleadoArray['statusMedico'] = $statusPadecimientos;
+                } else {
+                    unset($empleadoArray['statusMedico']);
+                }
+
+                if ($canViewExams) {
+                    $empleadoArray['statusExam'] = $statusExam;
+                    $empleadoArray['estadoExam'] = $estadoExam;
+                } else {
+                    unset($empleadoArray['statusExam'], $empleadoArray['estadoExam']);
+                }
                 $empleadoArray['statusCursos']    = $statusCursos;
                 $empleadoArray['estadoDocumento'] = $estadoDocumentos;
                 // Agregar al resultado

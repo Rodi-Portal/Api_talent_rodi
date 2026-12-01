@@ -9,6 +9,7 @@ use App\Models\Empleado;
 use App\Models\ExamEmpleado;
 use App\Models\SolicitudRenovacionArchivo;
 use App\Services\Auth\AdminClientScopeService;
+use App\Services\Auth\PermissionService;
 use App\Services\Documents\EmployeeDocumentPathService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Http\Request;
@@ -88,14 +89,16 @@ class EmpleadoCompartidoController extends Controller
             'cursos'
         );
 
-        $this->mergeCounts(
-            $summary,
-            $this->sharedCounts(
-                ExamEmpleado::class,
-                $employeeIds
-            ),
-            'examenes'
-        );
+        if ($this->canViewExams($administrator)) {
+            $this->mergeCounts(
+                $summary,
+                $this->sharedCounts(
+                    ExamEmpleado::class,
+                    $employeeIds
+                ),
+                'examenes'
+            );
+        }
         $pendingApprovals = SolicitudRenovacionArchivo::query()
             ->selectRaw('id_empleado, COUNT(*) AS total')
             ->where(
@@ -164,13 +167,16 @@ class EmpleadoCompartidoController extends Controller
             ->orderByDesc('edicion')
             ->get();
 
-        $exams = ExamEmpleado::query()
-            ->with('examOption:id,name')
-            ->where('employee_id', (int) $employee->id)
-            ->whereIn('share_scope', [2, 3])
-            ->where('status', '!=', 999)
-            ->orderByDesc('edicion')
-            ->get();
+        $exams = collect();
+        if ($this->canViewExams($administrator)) {
+            $exams = ExamEmpleado::query()
+                ->with('examOption:id,name')
+                ->where('employee_id', (int) $employee->id)
+                ->whereIn('share_scope', [2, 3])
+                ->where('status', '!=', 999)
+                ->orderByDesc('edicion')
+                ->get();
+        }
 
         return response()->json([
             'empleado'   => [
@@ -248,6 +254,10 @@ class EmpleadoCompartidoController extends Controller
             abort(404);
         }
 
+        if ($type === 'examen' && ! $this->canViewExams($administrator)) {
+            abort(403, 'No tienes permiso para consultar examenes.');
+        }
+
         $configuration = $types[$type];
 
         $item = $configuration['model']::query()
@@ -305,6 +315,15 @@ class EmpleadoCompartidoController extends Controller
             'Content-Disposition' =>
             'inline; filename="' . $fileName . '"',
         ]);
+    }
+
+    private function canViewExams(AdministradorAuth $administrator): bool
+    {
+        return app(PermissionService::class)->canAdminGlobal(
+            (int) $administrator->id,
+            (int) $administrator->id_rol,
+            'empleados.expediente.bgv_examenes.ver'
+        );
     }
 
     private function sharedCounts(
