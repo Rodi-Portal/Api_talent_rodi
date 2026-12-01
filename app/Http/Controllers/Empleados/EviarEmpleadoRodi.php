@@ -108,6 +108,7 @@ class EviarEmpleadoRodi extends Controller
             'socioeconomico' => $socioeconomico,
         ];
 
+        $idProyectoRodi = null;
         $seccion = null;
         $visita = null;
         $documentosSolicitados = [];
@@ -125,13 +126,28 @@ class EviarEmpleadoRodi extends Controller
                     );
                 }
 
+                $idProyectoRodi = config(
+                    'rodi_projects.mapping.' . $proyecto->id
+                );
+
+                if (
+                    ! is_int($idProyectoRodi)
+                    || $idProyectoRodi <= 0
+                    || (int) $proyecto->status !== 1
+                    || (string) $proyecto->id_cliente !== '0'
+                ) {
+                    return response()->json([
+                        'codigo' => 0,
+                        'msg' => 'The selected project is not linked to RODI',
+                    ], 422);
+                }
+
                 $seccion = [
                     'creacion' => $fechaHoy,
                     'id_usuario' => $proyecto->id_usuario,
                     'id_usuario_cliente' => $proyecto->id_usuario_cliente,
                     'id_usuario_subcliente' => $proyecto->id_usuario_subcliente,
                     'proyecto' => $proyecto->proyecto,
-                    'secciones' => $proyecto->secciones,
                     'lleva_identidad' => $proyecto->lleva_identidad,
                     'lleva_empleos' => $proyecto->lleva_empleos,
                     'lleva_criminal' => $proyecto->lleva_criminal,
@@ -195,7 +211,6 @@ class EviarEmpleadoRodi extends Controller
                     'cantidad_ref_clientes' =>
                         $proyecto->cantidad_ref_clientes,
                     'tipo_conclusion' => $proyecto->tipo_conclusion,
-                    'visita' => $proyecto->visita,
                     'tipo_pdf' => $proyecto->tipo_pdf,
                 ];
 
@@ -241,6 +256,7 @@ class EviarEmpleadoRodi extends Controller
                         'candidato' => $candidato,
                         'sync' => $sync,
                         'pruebas' => $pruebas,
+                        'id_proyecto_rodi' => $idProyectoRodi,
                         'seccion' => $seccion,
                         'visita' => $visita,
                         'documentos_requeridos' =>
