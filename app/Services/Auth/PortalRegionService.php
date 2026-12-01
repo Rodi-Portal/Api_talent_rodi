@@ -15,6 +15,7 @@ class PortalRegionService
     public static function requiresMexico(string $permission): bool
     {
         return str_starts_with($permission, 'empleados.expediente.medica.')
+            || str_starts_with($permission, 'exempleados.expediente.medica.')
             || str_starts_with($permission, 'empleados.expediente.bgv_examenes.');
     }
 

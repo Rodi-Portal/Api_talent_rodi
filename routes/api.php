@@ -865,15 +865,14 @@ Route::middleware(['api'])->group(function () {
     //Ruta  para  Actualizar   un empleado   desde el formulario
     Route::put('/empleados/update', [EmpleadoController::class, 'update']);
 
+    // El controlador valida el permiso medico segun el estado del empleado.
     Route::get('/medical-info/{id_empleado}', [MedicalInfoController::class, 'show'])->middleware([
         'auth:sanctum',
         'admin.session',
-        'admin.permission:empleados.expediente.medica.ver',
     ]);
     Route::put('/medical-info/{id_empleado}', [MedicalInfoController::class, 'upsert'])->middleware([
         'auth:sanctum',
         'admin.session',
-        'admin.permission:empleados.expediente.medica.editar',
     ]);
 
     Route::post(

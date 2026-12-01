@@ -6,18 +6,63 @@ use App\Models\MedicalInfo;
 use Illuminate\Http\Request;
 use App\Models\Auth\AdministradorAuth;
 use App\Services\Auth\AdminEmployeeScopeService;
+use App\Services\Auth\PermissionService;
+use App\Models\Empleado;
 
 class MedicalInfoController extends Controller
 {
+    private function authorizeMedical(
+        Request $request,
+        int $employeeId,
+        bool $editing
+    ): Empleado {
+        $administrator = $request->user();
+
+        abort_unless(
+            $administrator instanceof AdministradorAuth,
+            403
+        );
+
+        $employee = app(AdminEmployeeScopeService::class)
+            ->authorizeEmployee(
+                $administrator,
+                $employeeId
+            );
+
+        $permission = match ((int) $employee->status) {
+            1 => $editing
+                ? 'empleados.expediente.medica.editar'
+                : 'empleados.expediente.medica.ver',
+
+            2 => $editing
+                ? 'exempleados.expediente.medica.actualizar'
+                : 'exempleados.expediente.medica.ver',
+
+            default => null,
+        };
+
+        abort_if($permission === null, 403);
+
+        abort_unless(
+            app(PermissionService::class)->canAdminGlobal(
+                (int) $administrator->id,
+                (int) $administrator->id_rol,
+                $permission
+            ),
+            403,
+            'No tienes permiso para acceder a la informacion medica.'
+        );
+
+        return $employee;
+    }
+
     // Método para actualizar la información médica
     public function upsert(Request $request, int $empleadoId)
     {
-        $administrator = $request->user();
-        abort_unless($administrator instanceof AdministradorAuth, 403);
-
-        $emp = app(AdminEmployeeScopeService::class)->authorizeEmployee(
-            $administrator,
-            $empleadoId
+        $emp = $this->authorizeMedical(
+            $request,
+            $empleadoId,
+            true
         );
 
         // 1) Validación (sin creacion/edicion; Eloquent las maneja)
@@ -56,12 +101,10 @@ class MedicalInfoController extends Controller
 
     public function show(Request $request, int $id_empleado)
     {
-        $administrator = $request->user();
-        abort_unless($administrator instanceof AdministradorAuth, 403);
-
-        $employee = app(AdminEmployeeScopeService::class)->authorizeEmployee(
-            $administrator,
-            $id_empleado
+        $employee = $this->authorizeMedical(
+            $request,
+            $id_empleado,
+            false
         );
 
         $medicalInfo = MedicalInfo::where('id_empleado', $employee->id)->first();
