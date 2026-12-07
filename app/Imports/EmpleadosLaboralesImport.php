@@ -74,6 +74,72 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
         // 3) No se reconoció
         return [null, null];
     }
+    /**
+     * Conserva compatibilidad con descripciones anteriores
+     * sin alterar las claves oficiales del SAT.
+     */
+    private function invertirContratosCompatibles(array $catalogo): array
+    {
+        $equivalencias = $this->invert($catalogo);
+
+        $alias = [
+            '01' => [
+                'Tiempo indeterminado',
+                'Contrato indefinido',
+                'Indefinido',
+            ],
+            '02' => [
+                'Obra determinada',
+                'Contrato por obra determinada',
+            ],
+            '03' => [
+                'Tiempo determinado',
+            ],
+            '04' => [
+                'Temporada',
+            ],
+            '05' => [
+                'Sujeto a prueba',
+            ],
+            '06' => [
+                'Capacitación inicial',
+            ],
+            '07' => [
+                'Pago por hora laborada',
+            ],
+            '08' => [
+                'Comisión laboral',
+            ],
+            '09' => [
+                'Sin relación de trabajo',
+            ],
+            '99' => [
+                'Otro',
+            ],
+        ];
+
+        foreach ($alias as $clave => $descripciones) {
+            if (! array_key_exists($clave, $catalogo)) {
+                continue;
+            }
+
+            foreach ($descripciones as $descripcion) {
+                $normalizada = $this->norm($descripcion);
+
+                if ($normalizada === null) {
+                    continue;
+                }
+
+                // El catalogo oficial tiene prioridad.
+                if (! array_key_exists($normalizada, $equivalencias)) {
+                    $equivalencias[$normalizada] = (string) $clave;
+                }
+            }
+        }
+
+        return $equivalencias;
+    }
+
     private array $columnMap = []; // letra → key del heading
 
     public function headingRow(): int
@@ -153,7 +219,7 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
         $catPeriodicidades = $this->sat->periodicidades(); // ['01'=>'Diario','02'=>'Semanal',...]
 
         // Invertidos para resolver por descripción
-        $invContratos      = $this->invert($catContratos);
+        $invContratos = $this->invertirContratosCompatibles($catContratos);
         $invRegimenes      = $this->invert($catRegimenes);
         $invJornadas       = $this->invert($catJornadas);
         $invPeriodicidades = $this->invert($catPeriodicidades);
@@ -210,11 +276,39 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
 
         // ===== Guardar: legacy = descripción; *_sat = clave SAT =====
 // ...dentro de updateOrCreate([...], [ ... ])
+        $otroContratoImport = $clean($row['otro_tipo_contrato'] ?? null);
+
+        $descripcionContratoImport = $descContrato ?? $tipoContratoRaw;
+
+        // Conservar la descripcion particular y su clave SAT.
+        if ((string) $claveContrato === '99') {
+            if ($otroContratoImport !== null) {
+                $descripcionContratoImport = $otroContratoImport;
+            } else {
+                // Proteger descripciones existentes al importar Excel antiguos.
+                $contratoActual = LaboralesEmpleado::query()
+                    ->where('id_empleado', (int) $empleadoId)
+                    ->first([
+                        'tipo_contrato',
+                        'otro_tipo_contrato',
+                        'tipo_contrato_sat',
+                    ]);
+
+                if (
+                    $contratoActual !== null
+                    && (string) $contratoActual->tipo_contrato_sat === '99'
+                ) {
+                    $descripcionContratoImport = $contratoActual->tipo_contrato;
+                    $otroContratoImport = $contratoActual->otro_tipo_contrato;
+                }
+            }
+        }
+
         LaboralesEmpleado::updateOrCreate(
             ['id_empleado' => (int) $empleadoId],
             [
                 // Legacy (estos 3 pueden ir como descripción: caben en tus columnas)
-                'tipo_contrato'          => $descContrato ?? $tipoContratoRaw,
+                'tipo_contrato'          => $descripcionContratoImport,
                 'tipo_regimen'           => $descRegimen ?? $tipoRegimenRaw,
                 'tipo_jornada'           => $descJornada ?? $tipoJornadaRaw,
 
@@ -229,7 +323,7 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
                 'periodicidad_pago_sat'  => $clavePeriodicidad,
 
                 // Resto igual
-                'otro_tipo_contrato'     => $clean($row['otro_tipo_contrato'] ?? null),
+                'otro_tipo_contrato'     => $otroContratoImport,
                 'horas_dia'              => $clean($row['horas_dia'] ?? null),
                 'grupo_nomina'           => $clean($row['grupo_nomina'] ?? null),
                 'sindicato'              => $sindicato,

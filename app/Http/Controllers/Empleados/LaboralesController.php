@@ -129,7 +129,7 @@ class LaboralesController extends Controller
                 'tipoJornada'           => 'string|max:255',
                 'tipoRegimen'           => 'string|max:255',
                 // Claves SAT (no obligatorias por ahora)
-                'tipoContratoSat'       => 'nullable|string|size:2',
+                'tipoContratoSat'       => 'nullable|string|size:2|exists:portal_main.sat_tipo_contrato,clave',
                 'tipoRegimenSat'        => 'nullable|string|size:2',
                 'tipoJornadaSat'        => 'nullable|string|size:2',
                 'periodicidadPagoSat'   => 'nullable|string|size:2',
@@ -233,7 +233,7 @@ class LaboralesController extends Controller
             'tipoJornada'           => 'string|max:255',
             'tipoRegimen'           => 'string|max:255',
             // Claves SAT (no obligatorias por ahora)
-            'tipoContratoSat'       => 'nullable|string|size:2',
+            'tipoContratoSat'       => 'nullable|string|size:2|exists:portal_main.sat_tipo_contrato,clave',
             'tipoRegimenSat'        => 'nullable|string|size:2',
             'tipoJornadaSat'        => 'nullable|string|size:2',
             'periodicidadPagoSat'   => 'nullable|string|size:2',
@@ -282,7 +282,7 @@ class LaboralesController extends Controller
             'sueldo_mes'             => $request->sueldoMes,
             'tipo_contrato'          => $request->tipoContrato,
             'tipo_jornada'           => $request->tipoJornada,
-            'tipo_contrato_sat'      => $request->tipoContratoSat ?? $empleado->laborales->tipo_contrato_sat,
+            'tipo_contrato_sat'      => array_key_exists("tipoContratoSat", $request->all()) ? $request->input("tipoContratoSat") : $empleado->laborales->tipo_contrato_sat,
             'tipo_regimen_sat'       => $request->tipoRegimenSat ?? $empleado->laborales->tipo_regimen_sat,
             'tipo_jornada_sat'       => $request->tipoJornadaSat ?? $empleado->laborales->tipo_jornada_sat,
             'periodicidad_pago_sat'  => $request->periodicidadPagoSat ?? $empleado->laborales->periodicidad_pago_sat,

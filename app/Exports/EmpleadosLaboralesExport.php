@@ -48,6 +48,22 @@ class EmpleadosLaboralesExport implements FromCollection, WithHeadings, WithStyl
             ->map(function ($item) use ($val, $contratos, $regimenes, $jornadas, $periodicidades) {
                 // Descripciones SAT si hay clave; si no, legacy; si no, '--'
                 $descContrato = $contratos[$item->tipo_contrato_sat ?? ''] ?? $item->tipo_contrato ?? '--';
+                $otroContratoExport = $item->otro_tipo_contrato ?? null;
+
+                // Recuperar la descripcion particular de contratos legacy.
+                if (
+                    (string) ($item->tipo_contrato_sat ?? '') === '99'
+                    && in_array(trim((string) $otroContratoExport), ['', '--'], true)
+                ) {
+                    $legacy = trim((string) ($item->tipo_contrato ?? ''));
+
+                    if (! in_array(mb_strtolower($legacy), [
+                        '', '--', '99', 'otro', 'otro contrato'
+                    ], true)) {
+                        $otroContratoExport = $legacy;
+                    }
+                }
+
                 $descRegimen  = $regimenes[$item->tipo_regimen_sat ?? ''] ?? $item->tipo_regimen ?? '--';
                 $descJornada  = $jornadas[$item->tipo_jornada_sat ?? ''] ?? $item->tipo_jornada ?? '--';
                 $descPerio    = $periodicidades[$item->periodicidad_pago_sat ?? ''] ?? $item->periodicidad_pago ?? '--';
@@ -65,7 +81,7 @@ class EmpleadosLaboralesExport implements FromCollection, WithHeadings, WithStyl
                     $val($item->id_empleado ?? null),
                     $val($item->nombre_completo ?? null),
                     $val($descContrato),
-                    $val($item->otro_tipo_contrato ?? null),
+                    $val($otroContratoExport),
                     $val($descRegimen),
                     $val($descJornada),
                     $val($item->horas_dia ?? null),
