@@ -383,97 +383,85 @@ class TalentSafeIntegrationsApiClient
         ?array $json = null,
     ): Response {
         $baseUrl = rtrim(
-            (string) config(
-                'talentsafe_integrations.base_url'
-            ),
+            (string) config('talentsafe_integrations.base_url'),
             '/'
         );
 
-        $client = (string) config(
-            'talentsafe_integrations.client'
-        );
+        $client = (string) config('talentsafe_integrations.client');
+        $secret = (string) config('talentsafe_integrations.secret');
 
-        $secret = (string) config(
-            'talentsafe_integrations.secret'
-        );
-
-        if (
-            $baseUrl === '' ||
-            $client === '' ||
-            $secret === ''
-        ) {
+        if ($baseUrl === '' || $client === '' || $secret === '') {
             throw new InvalidArgumentException(
                 'La API de integraciones TalentSafe no está configurada.'
             );
         }
 
         $method = strtoupper($method);
-        $path   = '/' . ltrim($path, '/');
+        $path = '/' . ltrim($path, '/');
+
+        if (strpbrk($path, "?#\r\n") !== false) {
+            throw new InvalidArgumentException('Ruta interna inválida.');
+        }
 
         $timestamp = (string) time();
+        $nonce = bin2hex(random_bytes(16));
+
+        $queryString = http_build_query(
+            $query,
+            '',
+            '&',
+            PHP_QUERY_RFC3986
+        );
 
         $body = $json === null
             ? ''
             : json_encode(
-            $json,
-            JSON_UNESCAPED_UNICODE |
-            JSON_UNESCAPED_SLASHES |
-            JSON_THROW_ON_ERROR
-        );
-
-        $bodyHash = hash(
-            'sha256',
-            $body
-        );
+                $json,
+                JSON_UNESCAPED_UNICODE |
+                JSON_UNESCAPED_SLASHES |
+                JSON_THROW_ON_ERROR
+            );
 
         $canonical = implode("\n", [
+            '2',
+            $client,
             $method,
             $path,
+            $queryString,
             $timestamp,
-            $bodyHash,
+            $nonce,
+            hash('sha256', $body),
         ]);
 
         $signature = base64_encode(
-            hash_hmac(
-                'sha256',
-                $canonical,
-                $secret,
-                true
-            )
+            hash_hmac('sha256', $canonical, $secret, true)
         );
 
         $http = Http::acceptJson()
             ->connectTimeout(10)
             ->timeout(
-                (int) config(
-                    'talentsafe_integrations.timeout',
-                    30
-                )
+                (int) config('talentsafe_integrations.timeout', 30)
             )
+            ->withOptions(['allow_redirects' => false])
             ->withHeaders([
-                'X-TS-Client'    => $client,
+                'X-TS-Signature-Version' => '2',
+                'X-TS-Client' => $client,
                 'X-TS-Timestamp' => $timestamp,
+                'X-TS-Nonce' => $nonce,
                 'X-TS-Signature' => $signature,
             ]);
 
         if ($body !== '') {
-            $http = $http->withBody(
-                $body,
-                'application/json'
-            );
+            $http = $http->withBody($body, 'application/json');
         }
 
-        $options = [];
+        $url = $baseUrl . $path;
 
-        if ($query !== []) {
-            $options['query'] = $query;
+        if ($queryString !== '') {
+            $url .= '?' . $queryString;
         }
 
-        return $http->send(
-            $method,
-            $baseUrl . $path,
-            $options
-        );
+        return $http->send($method, $url);
     }
 
 
