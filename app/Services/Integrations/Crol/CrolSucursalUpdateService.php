@@ -1,5 +1,4 @@
 <?php
-
 namespace App\Services\Integrations\Crol;
 
 use Illuminate\Support\Facades\DB;
@@ -56,14 +55,17 @@ class CrolSucursalUpdateService
             );
         }
 
-        if ($cliente->crol_sucursal_id === null) {
+        if (
+            $cliente->crol_sucursal_nomina_id === null ||
+            (int) $cliente->crol_sucursal_nomina_id <= 0
+        ) {
             throw new RuntimeException(
                 'La sucursal todavía no está vinculada con CROL.'
             );
         }
 
         $crolSucursalId =
-            (int) $cliente->crol_sucursal_id;
+        (int) $cliente->crol_sucursal_nomina_id;
 
         if ($crolSucursalId <= 0) {
             throw new RuntimeException(
@@ -72,58 +74,58 @@ class CrolSucursalUpdateService
         }
 
         $payload = [
-            'nombre' =>
-                trim((string) $cliente->nombre),
+            'nombre'    =>
+            trim((string) $cliente->nombre),
 
-            'codigo' =>
-                trim((string) $cliente->clave),
+            'codigo'    =>
+            trim((string) $cliente->clave),
 
             /*
              * La sucursal ya fue filtrada por
              * status = 1 y eliminado = 0.
              */
-            'activo' => true,
+            'activo'    => true,
 
             'domicilio' => [
-                'calle' =>
-                    $this->limpiar(
-                        $cliente->calle
-                    ),
+                'calle'    =>
+                $this->limpiar(
+                    $cliente->calle
+                ),
 
                 'exterior' =>
-                    $this->limpiar(
-                        $cliente->exterior
-                    ),
+                $this->limpiar(
+                    $cliente->exterior
+                ),
 
                 'interior' =>
-                    $this->limpiar(
-                        $cliente->interior
-                    ),
+                $this->limpiar(
+                    $cliente->interior
+                ),
 
-                'colonia' =>
-                    $this->limpiar(
-                        $cliente->colonia
-                    ),
+                'colonia'  =>
+                $this->limpiar(
+                    $cliente->colonia
+                ),
 
-                'cp' =>
-                    $this->limpiar(
-                        $cliente->cp
-                    ),
+                'cp'       =>
+                $this->limpiar(
+                    $cliente->cp
+                ),
             ],
 
-            'telefono' =>
-                $this->limpiar(
-                    $cliente->telefono
-                ),
+            'telefono'  =>
+            $this->limpiar(
+                $cliente->telefono
+            ),
         ];
 
         $response =
-            $this->integrationsApi
-                ->crolActualizarSucursal(
-                    portalId: $portalId,
-                    sucursalId: $crolSucursalId,
-                    payload: $payload,
-                );
+        $this->integrationsApi
+            ->crolActualizarSucursal(
+                portalId: $portalId,
+                sucursalId: $crolSucursalId,
+                payload: $payload,
+            );
 
         $json = $response->json();
 
@@ -133,10 +135,10 @@ class CrolSucursalUpdateService
             ($json['status'] ?? false) !== true
         ) {
             $message =
-                is_array($json) &&
-                is_string($json['message'] ?? null)
-                    ? trim($json['message'])
-                    : '';
+            is_array($json) &&
+            is_string($json['message'] ?? null)
+                ? trim($json['message'])
+                : '';
 
             throw new RuntimeException(
                 $message !== ''
@@ -154,7 +156,7 @@ class CrolSucursalUpdateService
         }
 
         $returnedSucursalId =
-            (int) ($data['sucursal_id'] ?? 0);
+        (int) ($data['sucursal_id'] ?? 0);
 
         if ($returnedSucursalId <= 0) {
             throw new RuntimeException(
@@ -181,29 +183,25 @@ class CrolSucursalUpdateService
          * modificar su relación.
          */
         return [
-            'id' =>
-                (int) $cliente->id,
+            'id'                      =>
+            (int) $cliente->id,
 
-            'nombre' =>
-                $data['nombre']
-                    ?? $cliente->nombre,
+            'nombre'                  =>
+            $data['nombre'] ?? $cliente->nombre,
 
-            'clave' =>
-                $data['codigo']
-                    ?? $cliente->clave,
+            'clave'                   =>
+            $data['codigo'] ?? $cliente->clave,
 
-            'crol_sucursal_id' =>
-                $crolSucursalId,
+            'crol_sucursal_id'        =>
+            $cliente->crol_sucursal_id !== null
+                ? (int) $cliente->crol_sucursal_id
+                : null,
 
             'crol_sucursal_nomina_id' =>
-                $cliente->crol_sucursal_nomina_id !== null
-                    ? (int) $cliente->crol_sucursal_nomina_id
-                    : null,
+            $crolSucursalId,
 
-            'estado_crol' =>
-                $cliente->crol_sucursal_nomina_id !== null
-                    ? 'sincronizada'
-                    : 'vinculada_parcialmente',
+            'estado_crol'             =>
+            'sincronizada',
         ];
     }
 

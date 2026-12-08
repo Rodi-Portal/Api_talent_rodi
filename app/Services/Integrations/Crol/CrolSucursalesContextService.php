@@ -58,14 +58,9 @@ class CrolSucursalesContextService
                     ? (int) $cliente->crol_sucursal_nomina_id
                     : null;
 
-                $estado = match (true) {
-                    $adminId !== null && $nominaId !== null => 'sincronizada',
-
-                    $adminId !== null || $nominaId !== null => 'vinculada_parcialmente',
-
-                    default
-                                                            => 'pendiente',
-                };
+                $estado = $nominaId !== null && $nominaId > 0
+                    ? 'sincronizada'
+                    : 'pendiente';
                 return [
                     'id'                      => (int) $cliente->id,
                     'nombre'                  => $cliente->nombre,

@@ -16,6 +16,15 @@ class TalentSafeIntegrationsApiClient
         );
     }
 
+    public function crolEmpleadoCatalogosLaborales(int $portalId): Response
+    {
+        return $this->request(
+            method: 'GET',
+            path: '/api/internal/crol/empleados/catalogos-laborales',
+            query: ['portal_id' => $portalId],
+        );
+    }
+
     public function crolRegistrationCatalogs(): Response
     {
         return $this->request(
@@ -59,6 +68,46 @@ class TalentSafeIntegrationsApiClient
             method: 'POST',
             path: '/api/internal/crol/sucursales',
             json: $payload,
+        );
+    }
+    /**
+     * Confirma una sucursal después de guardar
+     * su vinculación en TalentSafe.
+     *
+     * @throws JsonException
+     */
+    public function crolConfirmarSucursal(
+        int $portalId,
+        int $clienteId,
+        int $operationId,
+        int $sucursalId,
+    ): Response {
+        return $this->request(
+            method: 'POST',
+            path: '/api/internal/crol/sucursales/confirmar',
+            json: [
+                'portal_id'    => $portalId,
+                'cliente_id'   => $clienteId,
+                'operation_id' => $operationId,
+                'sucursal_id'  => $sucursalId,
+            ],
+        );
+    }
+    /**
+     * Consulta el estado de registro de una sucursal.
+     * Operación de solo lectura.
+     */
+    public function crolConsultarOperacionSucursal(
+        int $portalId,
+        int $clienteId,
+    ): Response {
+        return $this->request(
+            method: 'GET',
+            path: '/api/internal/crol/sucursales/operacion',
+            query: [
+                'portal_id'  => $portalId,
+                'cliente_id' => $clienteId,
+            ],
         );
     }
 
@@ -121,6 +170,85 @@ class TalentSafeIntegrationsApiClient
             path: '/api/internal/crol/centros-costos',
             query: [
                 'portal_id' => $portalId,
+            ],
+        );
+    }
+
+/**
+ * Registra un centro de costo en CROL.
+ *
+ * @throws JsonException
+ */
+    public function crolCrearCentroCosto(
+        int $portalId,
+        array $payload,
+    ): Response {
+        $payload['portal_id'] = $portalId;
+
+        return $this->request(
+            method: 'POST',
+            path: '/api/internal/crol/centros-costos',
+            json: $payload,
+        );
+    }
+
+/**
+ * Actualiza un centro de costo existente en CROL.
+ *
+ * @throws JsonException
+ */
+    public function crolActualizarCentroCosto(
+        int $portalId,
+        int $centroCostoId,
+        array $payload,
+    ): Response {
+        if ($centroCostoId <= 0) {
+            throw new InvalidArgumentException(
+                'El identificador del centro de costo no es válido.'
+            );
+        }
+
+        $payload['portal_id'] = $portalId;
+
+        return $this->request(
+            method: 'PUT',
+            path: '/api/internal/crol/centros-costos/' . $centroCostoId,
+            json: $payload,
+        );
+    }
+
+    /**
+     * Consulta los empleados registrados en CROL.
+     *
+     * @throws JsonException
+     */
+    public function crolEmpleados(
+        int $portalId,
+    ): Response {
+        return $this->request(
+            method: 'GET',
+            path: '/api/internal/crol/empleados',
+            query: [
+                'portal_id' => $portalId,
+            ],
+        );
+    }
+
+    /**
+     * Consulta las vinculaciones confirmadas de empleados.
+     *
+     * @throws JsonException
+     */
+    public function crolEmpleadosVinculaciones(
+        int $portalId,
+        int $clienteId,
+    ): Response {
+        return $this->request(
+            method: 'GET',
+            path: '/api/internal/crol/empleados/vinculaciones',
+            query: [
+                'portal_id' => $portalId,
+                'client_id' => $clienteId,
             ],
         );
     }
@@ -194,6 +322,19 @@ class TalentSafeIntegrationsApiClient
         );
     }
 
+    public function crolActualizarFacturacion(
+        int $portalId,
+        array $payload,
+    ): Response {
+        $payload['portal_id'] = $portalId;
+
+        return $this->request(
+            method: 'PUT',
+            path: '/api/internal/crol/organizacion/facturacion',
+            json: $payload,
+        );
+    }
+
     public function crolCertificate(
         int $portalId,
         string $cerBase64,
@@ -210,6 +351,27 @@ class TalentSafeIntegrationsApiClient
                 'key_base64'   => $keyBase64,
                 'key_password' => $keyPassword,
                 'active'       => $active,
+            ],
+        );
+    }
+
+    /** Ruta interna firmada; solo el servidor decide los valores y referencias. */
+    public function crolSincronizarEmpleadoSeguro(
+        int $portalId,
+        int $clienteId,
+        int $empleadoId,
+        array $campos,
+        array $esperados,
+    ): Response {
+        return $this->request(
+            method: 'POST',
+            path: '/api/internal/crol/empleados/sincronizar',
+            json: [
+                'portal_id' => $portalId,
+                'client_id' => $clienteId,
+                'talentsafe_employee_id' => $empleadoId,
+                'campos' => $campos,
+                'esperados' => $esperados,
             ],
         );
     }
@@ -314,4 +476,18 @@ class TalentSafeIntegrationsApiClient
         );
     }
 
+
+    /** Consulta lectura puntual para comparar un empleado vinculado, via HMAC. */
+    public function crolEmpleadoComparacionBase(int $portalId, int $clienteId, int $talentSafeId): Response
+    {
+        return $this->request(
+            method: 'GET',
+            path: '/api/internal/crol/empleados/comparacion-base',
+            query: [
+                'portal_id' => $portalId,
+                'client_id' => $clienteId,
+                'talentsafe_employee_id' => $talentSafeId,
+            ],
+        );
+    }
 }

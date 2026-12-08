@@ -265,7 +265,7 @@ Route::middleware(['api'])->group(function () {
         '/integraciones/portal/clientes/candidatos/{candidateId}/documentos/zip',
         [RodiCandidateDocumentController::class, 'downloadZipForClient']
     );
-/// */  rutas    para  candidatos  socioeconomicos  y doping
+    /// */  rutas    para  candidatos  socioeconomicos  y doping
     Route::post('/candidatos', [ApiCandidatoSinEseController::class, 'store']);
     Route::post('/existe-cliente', [ApiClientesController::class, 'VerificarCliente']);
     Route::get('candidato-sync/{id_cliente_talent}', [ApiGetCandidatosByCliente::class, 'getByClienteTalent']);
@@ -370,7 +370,7 @@ Route::middleware(['api'])->group(function () {
         'admin.permission:exempleados.expediente.documentos_salida.ver',
     ]);
     // Expediente histórico de exempleados.
-// Documentos, cursos y exámenes almacenados en TalentSafe.
+    // Documentos, cursos y exámenes almacenados en TalentSafe.
 
     Route::get(
         '/exempleados/archivos/documentos/{id}',
@@ -460,7 +460,7 @@ Route::middleware(['api'])->group(function () {
     // ruta para eliminar EMpleados
     Route::delete('/delempleados/{id}', [EmpleadoController::class, 'deleteEmpleado']);
 
-/**************** Ruta para los laborales del empleado ****************/
+    /**************** Ruta para los laborales del empleado ****************/
 
     Route::get(
         '/empleado/{id_empleado}/laborales',
@@ -489,7 +489,7 @@ Route::middleware(['api'])->group(function () {
         'admin.permission:empleados.expediente.laborales.editar',
     ]);
 
-// Periodos de nómina
+    // Periodos de nómina
 
     Route::post(
         '/periodos-nomina-get',
@@ -536,7 +536,7 @@ Route::middleware(['api'])->group(function () {
         'admin.permission:empleados.expediente.laborales.prenomina_ver,comunicacion.nomina.prenomina.ver',
     ]);
 
-// Prenómina de empleados
+    // Prenómina de empleados
 
     Route::post(
         '/empleados/registro_prenomina',
@@ -574,7 +574,7 @@ Route::middleware(['api'])->group(function () {
         'admin.permission:empleados.expediente.laborales.prenomina_editar,comunicacion.nomina.prenomina.modificar_celdas',
     ]);
 
-// Incidencias de prenómina
+    // Incidencias de prenómina
 
     Route::post(
         '/incidencias/preview',
@@ -585,7 +585,7 @@ Route::middleware(['api'])->group(function () {
         'admin.permission:comunicacion.nomina.prenomina.ver',
     ]);
 
-/**************** Fin para los laborales del empleado ****************/
+    /**************** Fin para los laborales del empleado ****************/
 
     //***************  Inicio para  los  catalogos del SAT ********************/
 
@@ -1167,7 +1167,7 @@ Route::middleware(['api'])->group(function () {
         'admin.permission:exempleados.checklist_salida.completar',
     ]);
 
-// Consultar conclusiones.
+    // Consultar conclusiones.
     Route::get(
         '/conclusions/{id_empleado}',
         [
@@ -2412,6 +2412,13 @@ Route::prefix('integraciones/crol')
                 'store',
             ]
         );
+        Route::put(
+            '/organizacion/facturacion',
+            [
+                \App\Http\Controllers\Api\Integrations\CrolOrganizationBillingController::class,
+                'update',
+            ]
+        );
         Route::post(
             '/certificado',
             [
@@ -2455,6 +2462,66 @@ Route::prefix('integraciones/crol')
                 'index',
             ]
         );
+        Route::get(
+            '/empleados',
+            [
+                \App\Http\Controllers\Api\Integrations\CrolEmpleadosController::class,
+                'index',
+            ]
+        );
+        Route::get(
+            '/empleados-talentsafe',
+            [
+                \App\Http\Controllers\Api\Integrations\CrolEmpleadosTalentSafeController::class,
+                'index',
+            ]
+        );
+        // Lote persistente; conserva los middleware del grupo y el límite API global.
+        Route::post('/empleados/lote/vista-previa', [\App\Http\Controllers\Api\Integrations\CrolEmpleadosLoteController::class, 'vistaPrevia']);
+        Route::post('/empleados/lote/procesar', [\App\Http\Controllers\Api\Integrations\CrolEmpleadosLoteController::class, 'procesar']);
+        Route::get('/empleados/lote/actual', [\App\Http\Controllers\Api\Integrations\CrolEmpleadosLoteController::class, 'actual']);
+        Route::get('/empleados/lote/{id}', [\App\Http\Controllers\Api\Integrations\CrolEmpleadosLoteController::class, 'show'])->whereUuid('id');
+        // Solo lectura, dentro del grupo CROL autenticado.
+        // Vista previa y confirmacion individual. Heredan auth/session/permiso CROL.
+        Route::get(
+            '/empleados/sincronizacion/vista-previa',
+            [\App\Http\Controllers\Api\Integrations\CrolEmpleadosSincronizacionController::class, 'vistaPrevia']
+        )->middleware('throttle:30,1');
+        Route::post(
+            '/empleados/sincronizacion/confirmar',
+            [\App\Http\Controllers\Api\Integrations\CrolEmpleadosSincronizacionController::class, 'confirmar']
+        )->middleware('throttle:10,1');
+
+        Route::get(
+            '/empleados/comparar',
+            [\App\Http\Controllers\Api\Integrations\CrolEmpleadosComparacionController::class, 'show']
+        )->middleware('throttle:30,1');
+        Route::get(
+            '/empleados/conciliacion',
+            [
+                \App\Http\Controllers\Api\Integrations\CrolEmpleadosConciliacionController::class,
+                'index',
+            ]
+        );
+        Route::get(
+            '/empleados/validacion',
+            [
+                \App\Http\Controllers\Api\Integrations\CrolEmpleadosValidacionController::class,
+                'index',
+            ]
+        );
+        Route::post(
+            '/empleados/vista-previa',
+            \App\Http\Controllers\Api\Integrations\CrolEmpleadosVistaPreviaController::class
+        );
+        Route::post(
+            '/empleados/registrar',
+            \App\Http\Controllers\Api\Integrations\CrolEmpleadosRegistrarController::class
+        );
+        Route::get(
+            '/empleados/metodos-pago',
+            \App\Http\Controllers\Api\Integrations\CrolEmpleadosMetodosPagoController::class
+        );
 
         Route::get(
             '/grupos-nomina/catalogos',
@@ -2471,6 +2538,22 @@ Route::prefix('integraciones/crol')
                 'index',
             ]
         );
+
+        Route::post(
+            '/centros-costos',
+            [
+                \App\Http\Controllers\Api\Integrations\CrolCentroCostoController::class,
+                'store',
+            ]
+        );
+
+        Route::put(
+            '/centros-costos/{centroCostoId}',
+            [
+                \App\Http\Controllers\Api\Integrations\CrolCentroCostoController::class,
+                'update',
+            ]
+        )->whereNumber('centroCostoId');
 
         Route::post(
             '/grupos-nomina',

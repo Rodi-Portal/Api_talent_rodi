@@ -1,5 +1,4 @@
 <?php
-
 namespace App\Http\Controllers\Api\Integrations;
 
 use App\Http\Controllers\Controller;
@@ -52,85 +51,48 @@ class CrolOrganizationController extends Controller
 
         $payload = $request->validate([
             'organizacion.nombre' =>
-                ['required', 'string', 'max:150'],
+            ['required', 'string', 'max:150'],
 
-            'facturacion.razon_social' =>
-                ['required', 'string', 'max:255'],
+            'facturacion'         => ['prohibited'],
 
-            'facturacion.rfc' => [
-                'required',
-                'string',
-                'regex:/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/i',
-            ],
+            'domicilio.pais'      =>
+            ['nullable', 'string'],
 
-            'facturacion.regimen.id' =>
-                ['required', 'integer', 'min:1'],
+            'domicilio.estado'    =>
+            ['nullable', 'string'],
 
-            'facturacion.regimen.tipo' =>
-                ['nullable', 'integer'],
+            'domicilio.ciudad'    =>
+            ['nullable', 'string'],
 
-            'facturacion.regimen.nombre' =>
-                ['required', 'string'],
+            'domicilio.colonia'   =>
+            ['required', 'string'],
 
-            'facturacion.forma_pago.id' =>
-                ['required', 'integer', 'min:1'],
+            'domicilio.calle'     =>
+            ['required', 'string'],
 
-            'facturacion.forma_pago.clave_sat' =>
-                ['nullable', 'string'],
+            'domicilio.exterior'  =>
+            ['required', 'string'],
 
-            'facturacion.forma_pago.nombre' =>
-                ['required', 'string'],
+            'domicilio.interior'  =>
+            ['nullable', 'string'],
 
-            'facturacion.metodo_pago.id' =>
-                ['required', 'integer', 'min:1'],
+            'domicilio.cp'        =>
+            ['required', 'string'],
 
-            'facturacion.metodo_pago.nombre' =>
-                ['required', 'string'],
+            'contacto.nombre'     =>
+            ['required', 'string'],
 
-            'facturacion.uso_cfdi.clave' =>
-                ['required', 'string'],
+            'contacto.paterno'    =>
+            ['required', 'string'],
 
-            'facturacion.uso_cfdi.descripcion' =>
-                ['nullable', 'string'],
+            'contacto.materno'    =>
+            ['nullable', 'string'],
 
-            'domicilio.pais' =>
-                ['nullable', 'string'],
+            'contacto.email'      =>
+            ['required', 'email'],
 
-            'domicilio.estado' =>
-                ['nullable', 'string'],
-
-            'domicilio.ciudad' =>
-                ['nullable', 'string'],
-
-            'domicilio.colonia' =>
-                ['required', 'string'],
-
-            'domicilio.calle' =>
-                ['required', 'string'],
-
-            'domicilio.exterior' =>
-                ['required', 'string'],
-
-            'domicilio.interior' =>
-                ['nullable', 'string'],
-
-            'domicilio.cp' =>
-                ['required', 'string'],
-
-            'contacto.nombre' =>
-                ['required', 'string'],
-
-            'contacto.paterno' =>
-                ['required', 'string'],
-
-            'contacto.materno' =>
-                ['nullable', 'string'],
-
-            'contacto.email' =>
-                ['required', 'email'],
-
-            'contacto.telefono' =>
-                ['required', 'string'],
+            'contacto.telefono'   =>
+            ['required', 'string'],
         ]);
 
         try {
@@ -152,26 +114,26 @@ class CrolOrganizationController extends Controller
                 ));
 
                 return response()->json([
-                    'status' => false,
+                    'status'  => false,
                     'message' =>
-                        is_array($json) &&
-                        is_string($json['message'] ?? null)
-                            ? $json['message']
-                            : 'No fue posible guardar la organización en CROL.',
+                    is_array($json) &&
+                    is_string($json['message'] ?? null)
+                        ? $json['message']
+                        : 'No fue posible guardar la organización en CROL.',
                 ], 502);
             }
 
             return response()->json([
                 'status' => true,
-                'data' => $json['data'] ?? null,
+                'data'   => $json['data'] ?? null,
             ]);
         } catch (Throwable $e) {
             report($e);
 
             return response()->json([
-                'status' => false,
+                'status'  => false,
                 'message' =>
-                    'No fue posible comunicarse con la API de integraciones.',
+                'No fue posible comunicarse con la API de integraciones.',
             ], 502);
         }
     }

@@ -1,5 +1,4 @@
 <?php
-
 namespace App\Http\Controllers\Api\Integrations;
 
 use App\Http\Controllers\Controller;
@@ -9,7 +8,6 @@ use App\Services\Integrations\Crol\CrolSucursalRegistrationService;
 use App\Services\Integrations\Crol\PortalCrolContextService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Throwable;
 
 class CrolSucursalStoreController extends Controller
@@ -53,30 +51,30 @@ class CrolSucursalStoreController extends Controller
         $portalContext->obtener($portalId);
 
         $validated = $request->validate([
-            'cliente_id' => [
+            'cliente_id'         => [
                 'required',
                 'integer',
                 'min:1',
             ],
 
-            'nombre' => [
+            'nombre'             => [
                 'required',
                 'string',
                 'max:50',
             ],
 
-            'clave' => [
+            'clave'              => [
                 'required',
                 'string',
                 'max:16',
             ],
 
-            'domicilio' => [
+            'domicilio'          => [
                 'required',
                 'array',
             ],
 
-            'domicilio.calle' => [
+            'domicilio.calle'    => [
                 'nullable',
                 'string',
                 'max:255',
@@ -94,19 +92,19 @@ class CrolSucursalStoreController extends Controller
                 'max:32',
             ],
 
-            'domicilio.colonia' => [
+            'domicilio.colonia'  => [
                 'nullable',
                 'string',
                 'max:255',
             ],
 
-            'domicilio.cp' => [
+            'domicilio.cp'       => [
                 'nullable',
                 'string',
                 'max:16',
             ],
 
-            'telefono' => [
+            'telefono'           => [
                 'nullable',
                 'string',
                 'max:25',
@@ -114,47 +112,39 @@ class CrolSucursalStoreController extends Controller
         ]);
 
         try {
-            $result = DB::connection('portal_main')
-                ->transaction(function () use (
-                    $portalId,
-                    $validated,
-                    $localService,
-                    $service,
-                ) {
-                    /*
-                     * 1. Guardamos primero lo editado
-                     * en TalentSafe.
-                     */
-                    $localService->guardar(
-                        portalId: $portalId,
-                        clienteId: (int) $validated['cliente_id'],
-                        datos: $validated,
-                    );
+            /*
+            * 1. Guardar los datos locales.
+            * Este servicio maneja su propia transacción.
+            */
+            $localService->guardar(
+                portalId: $portalId,
+                clienteId: (int) $validated['cliente_id'],
+                datos: $validated,
+            );
 
-                    /*
-                     * 2. El servicio vuelve a leer
-                     * los datos recién guardados y
-                     * registra la sucursal en CROL.
-                     */
-                    return $service->registrar(
-                        portalId: $portalId,
-                        clienteId: (int) $validated['cliente_id'],
-                    );
-                });
+            /*
+            * 2. Registrar en CROL.
+            * No mantener transacciones abiertas
+            * durante llamadas HTTP externas.
+            */
+            $result = $service->registrar(
+                portalId: $portalId,
+                clienteId: (int) $validated['cliente_id'],
+            );
 
             return response()->json([
                 'status' => true,
-                'data' => $result,
+                'data'   => $result,
             ], 201);
         } catch (Throwable $e) {
             report($e);
 
             return response()->json([
-                'status' => false,
+                'status'  => false,
                 'message' =>
-                    $e->getMessage() !== ''
-                        ? $e->getMessage()
-                        : 'No fue posible registrar la sucursal en CROL.',
+                $e->getMessage() !== ''
+                    ? $e->getMessage()
+                    : 'No fue posible registrar la sucursal en CROL.',
             ], 502);
         }
     }
