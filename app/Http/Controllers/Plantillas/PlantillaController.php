@@ -560,13 +560,29 @@ class PlantillaController extends Controller
         ]);
     }
 
-    public function descargarAdjunto($id)
+    public function descargarAdjunto(Request $request, $id)
     {
+        $administrator = $request->user();
+
+        abort_unless(
+            $administrator instanceof AdministradorAuth,
+            403
+        );
+
+        $ids = $this->clientScope->permittedClientIds($administrator);
+
         $adjunto = PlantillaAdjunto::findOrFail($id);
 
-        $plantilla = Plantilla::findOrFail(
-            (int) $adjunto->id_plantilla
-        );
+        $plantilla = Plantilla::query()
+            ->where('id_portal', (int) $administrator->id_portal)
+            ->where(function ($query) use ($ids) {
+                $query->whereNull('id_cliente');
+
+                if ($ids !== []) {
+                    $query->orWhereIn('id_cliente', $ids);
+                }
+            })
+            ->findOrFail((int) $adjunto->id_plantilla);
 
         $ruta = $this->resolvePlantillaFile(
             (int) $plantilla->id_portal,

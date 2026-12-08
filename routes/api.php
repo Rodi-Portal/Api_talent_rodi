@@ -687,7 +687,11 @@ Route::middleware(['api'])->group(function () {
     Route::get(
         '/descargar-adjunto/{id}',
         [PlantillaController::class, 'descargarAdjunto']
-    );
+    )->middleware([
+        'auth:sanctum',
+        'admin.session',
+        'admin.permission:comunicacion.mensajeria.ver',
+    ]);
 
     Route::get(
         'plantillas/{plantilla}/logo',
