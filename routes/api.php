@@ -804,6 +804,31 @@ Route::middleware(['api'])->group(function () {
                 'admin.permission:comunicacion.politicas_asistencia.ver'
             );
 
+            // Catálogo común: Interna puede consultar y crear, no alterar horarios en uso.
+            Route::get(
+                '/horarios',
+                [\App\Http\Controllers\Comunicacion\HorariosCompartidosController::class, 'index']
+            )->middleware(
+                'admin.permission:comunicacion.politicas_asistencia.ver'
+            );
+            Route::post(
+                '/horarios',
+                [\App\Http\Controllers\Comunicacion\HorariosCompartidosController::class, 'store']
+            )->middleware([
+                'admin.permission:comunicacion.politicas_asistencia.ver',
+                'admin.permission:comunicacion.politicas_asistencia.crear',
+            ]);
+
+            Route::post('/horarios/{id}/versiones', [\App\Http\Controllers\Comunicacion\HorariosCompartidosController::class, 'versionar'])
+                ->whereNumber('id')->middleware(['admin.permission:comunicacion.politicas_asistencia.ver','admin.permission:comunicacion.politicas_asistencia.crear','admin.permission:comunicacion.politicas_asistencia.editar']);
+            Route::get('/asignaciones-horarios/historial', [\App\Http\Controllers\Comunicacion\AsignacionHorarioInternaController::class, 'historial'])
+                ->middleware('admin.permission:comunicacion.politicas_asistencia.ver');
+
+            Route::get('/asignaciones-horarios', [\App\Http\Controllers\Comunicacion\AsignacionHorarioInternaController::class, 'index'])
+                ->middleware('admin.permission:comunicacion.politicas_asistencia.ver');
+            Route::post('/asignaciones-horarios', [\App\Http\Controllers\Comunicacion\AsignacionHorarioInternaController::class, 'store'])
+                ->middleware(['admin.permission:comunicacion.politicas_asistencia.ver','admin.permission:comunicacion.politicas_asistencia.editar']);
+
             Route::get(
                 '/{id}',
                 [PoliticasAsistenciaController::class, 'show']
@@ -831,6 +856,14 @@ Route::middleware(['api'])->group(function () {
             )->middleware(
                 'admin.permission:comunicacion.politicas_asistencia.eliminar'
             );
+
+            Route::get('/{id}/horarios', [PoliticasAsistenciaController::class, 'horarios'])
+                ->whereNumber('id')->middleware('admin.permission:comunicacion.politicas_asistencia.ver');
+            Route::post('/{id}/horarios', [PoliticasAsistenciaController::class, 'programarHorario'])
+                ->whereNumber('id')->middleware([
+                    'admin.permission:comunicacion.politicas_asistencia.ver',
+                    'admin.permission:comunicacion.politicas_asistencia.editar',
+                ]);
 
             Route::get(
                 '/{id}/festivos',

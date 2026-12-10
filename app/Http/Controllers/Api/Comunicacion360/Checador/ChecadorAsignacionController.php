@@ -313,39 +313,6 @@ class ChecadorAsignacionController extends Controller
 
         $conexion = DB::connection('portal_main');
 
-        $asignacionesAnteriores = $conexion
-            ->table('checador_asignaciones')
-            ->where(
-                'id_portal',
-                (int) $administrator->id_portal
-            )
-            ->where(
-                'id_cliente',
-                (int) $plantilla->id_cliente
-            )
-            ->where(
-                'id_plantilla_checada',
-                (int) $plantilla->id
-            )
-            ->where('activa', 1)
-            ->get([
-                'id_empleado',
-                'id_plantilla_horario',
-                'fecha_inicio',
-                'fecha_fin',
-                'prioridad',
-            ])
-            ->map(fn($item) => [
-                'id_empleado'          => (int) $item->id_empleado,
-                'id_plantilla_horario' =>
-                (int) $item->id_plantilla_horario,
-                'fecha_inicio'         => $item->fecha_inicio,
-                'fecha_fin'            => $item->fecha_fin,
-                'prioridad'            => (int) $item->prioridad,
-            ])
-            ->values()
-            ->all();
-
         $nuevasAsignaciones = [];
 
         foreach ($empleados as $idEmpleado) {
@@ -364,83 +331,76 @@ class ChecadorAsignacionController extends Controller
             $conexion,
             $administrator,
             $plantilla,
-            $nuevasAsignaciones
+            $nuevasAsignaciones,
+            $request
         ) {
-            $conexion
-                ->table('checador_asignaciones')
-                ->where(
-                    'id_portal',
-                    (int) $administrator->id_portal
-                )
-                ->where(
-                    'id_cliente',
-                    (int) $plantilla->id_cliente
-                )
-                ->where(
-                    'id_plantilla_checada',
-                    (int) $plantilla->id
-                )
-                ->where('activa', 1)
-                ->update([
-                    'activa'     => 0,
-                    'updated_at' => now(),
-                ]);
+            $this->bloquearClienteAsignaciones($conexion, (int) $administrator->id_portal, (int) $plantilla->id_cliente);
+            $activas = $conexion->table('checador_asignaciones')
+                ->where('id_portal', (int) $administrator->id_portal)
+                ->where('id_cliente', (int) $plantilla->id_cliente)
+                ->where('id_plantilla_checada', (int) $plantilla->id)
+                ->where('activa', 1);
+            $asignacionesAnteriores = $this->snapshotAsignaciones($activas);
+            (clone $activas)->update([
+                'activa' => 0,
+                'updated_at' => now(),
+            ]);
 
-            if ($nuevasAsignaciones === []) {
-                return;
+            if ($nuevasAsignaciones !== []) {
+                $createdAt = now();
+
+                $rows = collect($nuevasAsignaciones)
+                    ->map(function ($asignacion) use (
+                        $administrator,
+                        $plantilla,
+                        $createdAt
+                    ) {
+                        return array_merge($asignacion, [
+                            'id_portal'            =>
+                            (int) $administrator->id_portal,
+                            'id_cliente'           =>
+                            (int) $plantilla->id_cliente,
+                            'id_plantilla_checada' =>
+                            (int) $plantilla->id,
+                            'activa'               => 1,
+                            'created_at'           => $createdAt,
+                            'updated_at'           => $createdAt,
+                        ]);
+                    })
+                    ->all();
+
+                $conexion
+                    ->table('checador_asignaciones')
+                    ->insert($rows);
             }
 
-            $createdAt = now();
+            $asignacionesNuevas = $this->snapshotAsignaciones($activas);
 
-            $rows = collect($nuevasAsignaciones)
-                ->map(function ($asignacion) use (
-                    $administrator,
-                    $plantilla,
-                    $createdAt
-                ) {
-                    return array_merge($asignacion, [
-                        'id_portal'            =>
-                        (int) $administrator->id_portal,
-                        'id_cliente'           =>
-                        (int) $plantilla->id_cliente,
-                        'id_plantilla_checada' =>
-                        (int) $plantilla->id,
-                        'activa'               => 1,
-                        'created_at'           => $createdAt,
-                        'updated_at'           => $createdAt,
-                    ]);
-                })
-                ->all();
-
-            $conexion
-                ->table('checador_asignaciones')
-                ->insert($rows);
+            $this->auditoria->registrarObligatorio([
+                'id_portal'        =>
+                (int) $administrator->id_portal,
+                'id_cliente'       =>
+                (int) $plantilla->id_cliente,
+                'actor_tipo'       => 'administrador',
+                'actor_id'         => (int) $administrator->id,
+                'actor_nombre'     =>
+                $this->administratorName($administrator),
+                'modulo'           => 'comunicacion360',
+                'entidad_tipo'     => 'plantilla_checada_asignaciones',
+                'entidad_id'       => (int) $plantilla->id,
+                'accion'           => 'actualizar_asignaciones',
+                'resultado'        => 'exitoso',
+                'descripcion'      =>
+                'Asignaciones de la plantilla de checada actualizadas.',
+                'datos_anteriores' => [
+                    'asignaciones' => $asignacionesAnteriores,
+                ],
+                'datos_nuevos'     => [
+                    'plantilla'    => $plantilla->nombre,
+                    'asignaciones' => $asignacionesNuevas,
+                ],
+            ], $request);
         });
-
-        $this->auditoria->registrar([
-            'id_portal'        =>
-            (int) $administrator->id_portal,
-            'id_cliente'       =>
-            (int) $plantilla->id_cliente,
-            'actor_tipo'       => 'administrador',
-            'actor_id'         => (int) $administrator->id,
-            'actor_nombre'     =>
-            $this->administratorName($administrator),
-            'modulo'           => 'comunicacion360',
-            'entidad_tipo'     => 'plantilla_checada_asignaciones',
-            'entidad_id'       => (int) $plantilla->id,
-            'accion'           => 'actualizar_asignaciones',
-            'resultado'        => 'exitoso',
-            'descripcion'      =>
-            'Asignaciones de la plantilla de checada actualizadas.',
-            'datos_anteriores' => [
-                'asignaciones' => $asignacionesAnteriores,
-            ],
-            'datos_nuevos'     => [
-                'plantilla'    => $plantilla->nombre,
-                'asignaciones' => $nuevasAsignaciones,
-            ],
-        ], $request);
 
         return response()->json([
             'ok'      => true,
@@ -639,31 +599,6 @@ class ChecadorAsignacionController extends Controller
         $prioridad   = (int) ($data['prioridad'] ?? 1);
         $conexion    = DB::connection('portal_main');
 
-        $asignacionesAnteriores = $conexion
-            ->table('checador_asignaciones')
-            ->where('id_portal', $idPortal)
-            ->where('id_cliente', $idCliente)
-            ->where('id_empleado', (int) $empleado->id)
-            ->where('activa', 1)
-            ->get([
-                'id_plantilla_checada',
-                'id_plantilla_horario',
-                'fecha_inicio',
-                'fecha_fin',
-                'prioridad',
-            ])
-            ->map(fn($item) => [
-                'id_plantilla_checada' =>
-                (int) $item->id_plantilla_checada,
-                'id_plantilla_horario' =>
-                (int) $item->id_plantilla_horario,
-                'fecha_inicio'         => $item->fecha_inicio,
-                'fecha_fin'            => $item->fecha_fin,
-                'prioridad'            => (int) $item->prioridad,
-            ])
-            ->values()
-            ->all();
-
         $nuevasAsignaciones = $horarios
             ->map(fn($idHorario) => [
                 'id_plantilla_checada' =>
@@ -682,21 +617,22 @@ class ChecadorAsignacionController extends Controller
             $idPortal,
             $idCliente,
             $empleado,
-            $nuevasAsignaciones
+            $nuevasAsignaciones,
+            $request,
+            $administrator,
+            $plantilla
         ) {
-            $conexion
-                ->table('checador_asignaciones')
+            $this->bloquearClienteAsignaciones($conexion, $idPortal, $idCliente);
+            $activas = $conexion->table('checador_asignaciones')
                 ->where('id_portal', $idPortal)
                 ->where('id_cliente', $idCliente)
-                ->where(
-                    'id_empleado',
-                    (int) $empleado->id
-                )
-                ->where('activa', 1)
-                ->update([
-                    'activa'     => 0,
-                    'updated_at' => now(),
-                ]);
+                ->where('id_empleado', (int) $empleado->id)
+                ->where('activa', 1);
+            $asignacionesAnteriores = $this->snapshotAsignaciones($activas);
+            (clone $activas)->update([
+                'activa' => 0,
+                'updated_at' => now(),
+            ]);
 
             $createdAt = now();
 
@@ -722,41 +658,43 @@ class ChecadorAsignacionController extends Controller
             $conexion
                 ->table('checador_asignaciones')
                 ->insert($rows);
+
+            $asignacionesNuevas = $this->snapshotAsignaciones($activas);
+
+            $nombreEmpleado = trim(collect([
+                $empleado->nombre,
+                $empleado->paterno,
+                $empleado->materno,
+            ])->filter()->implode(' '));
+
+            $this->auditoria->registrarObligatorio([
+                'id_portal'        => $idPortal,
+                'id_cliente'       => $idCliente,
+                'actor_tipo'       => 'administrador',
+                'actor_id'         => (int) $administrator->id,
+                'actor_nombre'     =>
+                $this->administratorName($administrator),
+                'modulo'           => 'comunicacion360',
+                'entidad_tipo'     =>
+                'plantilla_checada_asignaciones',
+                'entidad_id'       => (int) $plantilla->id,
+                'accion'           => 'actualizar_asignaciones',
+                'resultado'        => 'exitoso',
+                'descripcion'      =>
+                'Plantilla de checada asignada al colaborador.',
+                'datos_anteriores' => [
+                    'id_empleado'  => (int) $empleado->id,
+                    'empleado'     => $nombreEmpleado,
+                    'asignaciones' => $asignacionesAnteriores,
+                ],
+                'datos_nuevos'     => [
+                    'id_empleado'  => (int) $empleado->id,
+                    'empleado'     => $nombreEmpleado,
+                    'plantilla'    => $plantilla->nombre,
+                    'asignaciones' => $asignacionesNuevas,
+                ],
+            ], $request);
         });
-
-        $nombreEmpleado = trim(collect([
-            $empleado->nombre,
-            $empleado->paterno,
-            $empleado->materno,
-        ])->filter()->implode(' '));
-
-        $this->auditoria->registrar([
-            'id_portal'        => $idPortal,
-            'id_cliente'       => $idCliente,
-            'actor_tipo'       => 'administrador',
-            'actor_id'         => (int) $administrator->id,
-            'actor_nombre'     =>
-            $this->administratorName($administrator),
-            'modulo'           => 'comunicacion360',
-            'entidad_tipo'     =>
-            'plantilla_checada_asignaciones',
-            'entidad_id'       => (int) $plantilla->id,
-            'accion'           => 'actualizar_asignaciones',
-            'resultado'        => 'exitoso',
-            'descripcion'      =>
-            'Plantilla de checada asignada al colaborador.',
-            'datos_anteriores' => [
-                'id_empleado'  => (int) $empleado->id,
-                'empleado'     => $nombreEmpleado,
-                'asignaciones' => $asignacionesAnteriores,
-            ],
-            'datos_nuevos'     => [
-                'id_empleado'  => (int) $empleado->id,
-                'empleado'     => $nombreEmpleado,
-                'plantilla'    => $plantilla->nombre,
-                'asignaciones' => $nuevasAsignaciones,
-            ],
-        ], $request);
 
         return response()->json([
             'ok'      => true,
@@ -857,6 +795,34 @@ class ChecadorAsignacionController extends Controller
             ->values();
 
         return response()->json($data);
+    }
+
+    // Ambas escrituras usan el mismo bloqueo, incluso si no hay asignaciones previas.
+    private function bloquearClienteAsignaciones($conexion, int $idPortal, int $idCliente): void
+    {
+        if (! $conexion->table('cliente')
+            ->where('id', $idCliente)
+            ->where('id_portal', $idPortal)
+            ->lockForUpdate()->first(['id'])) {
+            throw new AuthorizationException('Sucursal no disponible.');
+        }
+    }
+
+    private function snapshotAsignaciones($query): array
+    {
+        return (clone $query)->orderBy('id')->lockForUpdate()->get([
+            'id', 'id_empleado', 'id_plantilla_checada', 'id_plantilla_horario',
+            'fecha_inicio', 'fecha_fin', 'prioridad', 'activa',
+        ])->map(fn ($item) => [
+            'id' => (int) $item->id,
+            'id_empleado' => (int) $item->id_empleado,
+            'id_plantilla_checada' => (int) $item->id_plantilla_checada,
+            'id_plantilla_horario' => (int) $item->id_plantilla_horario,
+            'fecha_inicio' => $item->fecha_inicio,
+            'fecha_fin' => $item->fecha_fin,
+            'prioridad' => (int) $item->prioridad,
+            'activa' => (int) $item->activa,
+        ])->all();
     }
 
     private function administratorName(

@@ -34,11 +34,15 @@ final class ResolverPolitica
 
         // Traer emp_code solo para compatibilidad con tablas de política (varchar)
         $emp = DB::connection($this->conn)->table('empleados')
-            ->select('id', 'id_empleado') // id_empleado = código opcional
+            ->select('id', 'id_empleado', 'id_cliente') // id_empleado = código opcional
             ->where('id', $empleadoId)
+            ->where('id_portal', $portalId)
+            ->when($clienteId !== null, fn ($q) => $q->where('id_cliente', $clienteId))
             ->first();
 
         if (!$emp) return null;
+
+        $clienteId = $clienteId ?? ($emp->id_cliente !== null ? (int) $emp->id_cliente : null);
 
         $empCode  = trim((string)($emp->id_empleado ?? '')); // puede estar vacío
         $empIdStr = (string)$empleadoId;
@@ -114,11 +118,11 @@ final class ResolverPolitica
                 $w->whereNull('pa.id_cliente');
                 if ($clienteId) $w->orWhere('pa.id_cliente', $clienteId);
             })
+            ->where('pa.scope', 'EMPLEADO')
             ->where(function ($w) use ($empCode, $empIdStr) {
-                // scope EMPLEADO o coincidencia por id_empleado (código o id numérico en string)
-                $w->where('pa.scope', 'EMPLEADO');
+                // El alcance individual no sustituye la coincidencia de identidad.
+                $w->where('pa.id_empleado', $empIdStr);
                 if ($empCode !== '') $w->orWhere('pa.id_empleado', $empCode);
-                $w->orWhere('pa.id_empleado', $empIdStr);
             });
 
         $this->filterVigencia($q, $day);
@@ -134,6 +138,7 @@ final class ResolverPolitica
         $q = DB::connection($this->conn)->table('politica_asistencia_empleado AS pae')
             ->join('politica_asistencia AS pa', 'pa.id', '=', 'pae.id_politica_asistencia')
             ->select($this->baseSelect())
+            ->where('pa.scope', 'EMPLEADO')
             ->where('pa.id_portal', $portalId)
             ->where(function ($w) use ($clienteId) {
                 $w->whereNull('pa.id_cliente');
@@ -170,6 +175,10 @@ final class ResolverPolitica
         $q = DB::connection($this->conn)->table('politica_asistencia_cliente AS pac')
             ->join('politica_asistencia AS pa', 'pa.id', '=', 'pac.id_politica_asistencia')
             ->select($this->baseSelect())
+            ->where('pa.scope', 'SUCURSAL')
+            ->where(function ($w) use ($clienteId) {
+                $w->whereNull('pa.id_cliente')->orWhere('pa.id_cliente', $clienteId);
+            })
             ->where('pa.id_portal', $portalId)
             ->where('pac.id_cliente', $clienteId);
 
@@ -188,7 +197,13 @@ final class ResolverPolitica
             ->where(function ($w) {
                 $w->where('pa.scope', 'PORTAL')
                   ->orWhere(function ($z) {
-                      $z->where('pa.scope', 'SUCURSAL')->whereNull('pa.id_cliente');
+                      // Una política asignada mediante pivotes no es genérica.
+                      $z->where('pa.scope', 'SUCURSAL')->whereNull('pa.id_cliente')
+                        ->whereNotExists(function ($pivot) {
+                            $pivot->selectRaw('1')
+                                ->from('politica_asistencia_cliente AS pac')
+                                ->whereColumn('pac.id_politica_asistencia', 'pa.id');
+                        });
                   });
             });
 

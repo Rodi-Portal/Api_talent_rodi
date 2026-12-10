@@ -5,6 +5,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Auth\AdministradorAuth; // ⬅️ festivos
 use App\Models\PoliticaAsistencia;
 use App\Services\Auth\AdminClientScopeService;
+use App\Services\Asistencia\HorariosPoliticaService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
@@ -17,6 +18,23 @@ class PoliticasAsistenciaController extends Controller
     public function __construct(
         private AdminClientScopeService $clientScope
     ) {}
+    public function horarios(Request $request, int $id, HorariosPoliticaService $service)
+    {
+        $admin = $this->enforceAuthenticatedPortal($request);
+        $data = $service->consultar($admin, $id);
+        $data['puede_programar'] = app(\App\Services\Auth\PermissionService::class)->canAdminGlobal(
+            (int)$admin->id, (int)$admin->id_rol, 'comunicacion.politicas_asistencia.editar'
+        );
+        return response()->json(['ok'=>true,'data'=>$data]);
+    }
+
+    public function programarHorario(Request $request, int $id, HorariosPoliticaService $service)
+    {
+        $admin=$this->enforceAuthenticatedPortal($request);
+        $data=$request->validate(['id_horario'=>['required','integer','min:1'],'vigente_desde'=>['required','date_format:Y-m-d']]);
+        return response()->json(['ok'=>true,'data'=>$service->programar($admin,$id,(int)$data['id_horario'],$data['vigente_desde'],$request)],201);
+    }
+
     /* ============================================================
      * GET /api/politicas-asistencia
      * Filtros: id_portal (req), id_cliente (opt), estado (opt), q (opt), per_page (opt)
@@ -154,6 +172,21 @@ class PoliticasAsistenciaController extends Controller
     {
         $this->enforceAuthenticatedPortal($request);
         $v = $this->validatedData($request);
+        if ($v['calcular_extras'] || $v['contar_salida_temprano']) {
+            throw ValidationException::withMessages([
+                'politica' => 'Las nuevas políticas no generan horas extras automáticamente ni convierten salidas anticipadas en retardos.',
+            ]);
+        }
+
+        // Una incidencia no autoriza un descuento de nómina.
+        // Los campos históricos se conservan, pero no se configuran en altas nuevas.
+        if ($v['descuento_retardo_modo'] !== 'ninguno' || (float)$v['descuento_retardo_valor'] !== 0.0
+            || $v['usar_descuento_falta_laboral'] || $v['descuento_falta_modo'] !== 'ninguno'
+            || (float)$v['descuento_falta_valor'] !== 0.0) {
+            throw ValidationException::withMessages([
+                'politica' => 'Los descuentos se deciden al aplicar incidencias en prenómina.',
+            ]);
+        }
 
         // ⬅️ nombre único por portal (ajusta si quieres por scope)
         $this->assertUniqueNameOr409($v);
@@ -208,7 +241,21 @@ class PoliticasAsistenciaController extends Controller
         );
         DB::connection($this->modelConnName())->beginTransaction();
         try {
-            $politica->fill($this->mapFillable($v));
+            $politica = PoliticaAsistencia::query()->delPortal((int)$administrator->id_portal)
+                ->where('id', $id)->lockForUpdate()->firstOrFail();
+            $this->authorizePolicyScope($administrator, $politica);
+            if (HorariosPoliticaService::tieneVinculos($politica->horario_json)) {
+                throw new \RuntimeException('La política tiene horarios versionados. No se puede editar ni eliminar desde el formulario anterior.');
+            }
+            if (($v['calcular_extras'] && !$politica->calcular_extras) || ($v['contar_salida_temprano'] && !$politica->contar_salida_temprano)) {
+                throw new \RuntimeException('No se pueden activar estas reglas anteriores. Las horas extras requieren aprobación y la salida anticipada se trata por separado.');
+            }
+            $campos = $this->mapFillable($v);
+            // Ya no son editables desde políticas. No borrar ni reescribir valores históricos.
+            foreach (['descuento_retardo_modo', 'descuento_retardo_valor', 'usar_descuento_falta_laboral', 'descuento_falta_modo', 'descuento_falta_valor'] as $campo) {
+                unset($campos[$campo]);
+            }
+            $politica->fill($campos);
             $politica->save();
 
             $this->syncPivots($politica, $v);
@@ -259,6 +306,12 @@ class PoliticasAsistenciaController extends Controller
 
         DB::connection($this->modelConnName())->beginTransaction();
         try {
+            $politica = PoliticaAsistencia::query()->delPortal((int)$administrator->id_portal)
+                ->where('id', $id)->lockForUpdate()->firstOrFail();
+            $this->authorizePolicyScope($administrator, $politica);
+            if (HorariosPoliticaService::tieneVinculos($politica->horario_json)) {
+                throw new \RuntimeException('La política tiene horarios versionados. No se puede editar ni eliminar desde el formulario anterior.');
+            }
             // Borrar pivotes (por si no tienes ON DELETE CASCADE)
             $conn->table('politica_asistencia_empleado')->where('id_politica_asistencia', $politica->id)->delete();
             $conn->table('politica_asistencia_cliente')->where('id_politica_asistencia', $politica->id)->delete();
@@ -518,8 +571,8 @@ class PoliticasAsistenciaController extends Controller
             'retardos_por_falta'           => ['required', 'integer', 'min:1', 'max:50'],
             'contar_salida_temprano'       => ['nullable', 'boolean'],
 
-            'descuento_retardo_modo'       => ['required', Rule::in(['ninguno', 'por_evento', 'por_minuto'])],
-            'descuento_retardo_valor'      => ['required', 'numeric', 'min:0', 'max:100'],
+            'descuento_retardo_modo'       => ['nullable', Rule::in(['ninguno', 'por_evento', 'por_minuto'])],
+            'descuento_retardo_valor'      => ['nullable', 'numeric', 'min:0', 'max:100'],
 
             'usar_descuento_falta_laboral' => ['nullable', 'boolean'],
             'descuento_falta_modo'         => ['nullable', Rule::in(['ninguno', 'porcentaje_dia', 'fijo'])],
@@ -552,6 +605,8 @@ class PoliticasAsistenciaController extends Controller
         $v['criterio_extra']               = $v['criterio_extra'] ?? 'sobre_salida';
         $v['timezone']                     = $v['timezone'] ?? 'America/Mexico_City';
         $v['estado']                       = $v['estado'] ?? 'publicada';
+        $v['descuento_retardo_modo']       = $v['descuento_retardo_modo'] ?? 'ninguno';
+        $v['descuento_retardo_valor']      = (float) ($v['descuento_retardo_valor'] ?? 0);
         $v['usar_descuento_falta_laboral'] = (bool) ($v['usar_descuento_falta_laboral'] ?? false);
         $v['descuento_falta_modo']         = $v['descuento_falta_modo'] ?? 'ninguno';
         $v['descuento_falta_valor']        = (float) ($v['descuento_falta_valor'] ?? 0);

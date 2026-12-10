@@ -106,7 +106,7 @@ class ChecadorHorarioPlantillaController extends Controller
 
                 $horario->load('detalles');
 
-                $this->auditoria->registrar([
+                $this->auditoria->registrarObligatorio([
                     'id_portal'    =>
                     (int) $administrator->id_portal,
                     'id_cliente'   =>
@@ -159,10 +159,17 @@ class ChecadorHorarioPlantillaController extends Controller
             [(int) $horario->id_cliente]
         );
 
-        $datosAnteriores = $horario
-            ->load('detalles')
-            ->toArray();
-        DB::connection('portal_main')->transaction(function () use ($horario, $data) {
+        $horario = DB::connection('portal_main')->transaction(function () use (
+            $horario, $data, $administrator, $request
+        ) {
+            $horario = ChecadorHorarioPlantilla::query()
+                ->where('id', $horario->id)
+                ->where('id_portal', (int) $administrator->id_portal)
+                ->where('id_cliente', (int) $horario->id_cliente)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $datosAnteriores = $horario->load('detalles')->toArray();
             $horario->update([
                 'nombre'                      => $data['nombre'],
                 'descripcion'                 => $data['descripcion'] ?? null,
@@ -177,33 +184,35 @@ class ChecadorHorarioPlantillaController extends Controller
             $horario->detalles()->delete();
 
             $this->guardarDetalles($horario, $data['detalles'] ?? []);
+
+            $horario = $horario->fresh('detalles');
+
+            $datosNuevos = $horario->toArray();
+
+            $this->auditoria->registrarObligatorio([
+                'id_portal'        =>
+                (int) $administrator->id_portal,
+                'id_cliente'       =>
+                (int) $horario->id_cliente,
+                'actor_tipo'       => 'administrador',
+                'actor_id'         => (int) $administrator->id,
+                'actor_nombre'     =>
+                $this->administratorName($administrator),
+                'modulo'           => 'comunicacion360',
+                'entidad_tipo'     => 'horario_checada',
+                'entidad_id'       => (int) $horario->id,
+                'accion'           => 'actualizar',
+                'resultado'        => 'exitoso',
+                'descripcion'      =>
+                'Horario del checador actualizado.',
+                'datos_anteriores' =>
+                $datosAnteriores,
+                'datos_nuevos'     =>
+                $datosNuevos,
+            ], $request);
+
+            return $horario;
         });
-
-        $horario = $horario->fresh('detalles');
-
-        $datosNuevos = $horario->toArray();
-
-        $this->auditoria->registrar([
-            'id_portal'        =>
-            (int) $administrator->id_portal,
-            'id_cliente'       =>
-            (int) $horario->id_cliente,
-            'actor_tipo'       => 'administrador',
-            'actor_id'         => (int) $administrator->id,
-            'actor_nombre'     =>
-            $this->administratorName($administrator),
-            'modulo'           => 'comunicacion360',
-            'entidad_tipo'     => 'horario_checada',
-            'entidad_id'       => (int) $horario->id,
-            'accion'           => 'actualizar',
-            'resultado'        => 'exitoso',
-            'descripcion'      =>
-            'Horario del checador actualizado.',
-            'datos_anteriores' =>
-            $datosAnteriores,
-            'datos_nuevos'     =>
-            $datosNuevos,
-        ], $request);
 
         return response()->json([
             'ok'      => true,
@@ -237,34 +246,48 @@ class ChecadorHorarioPlantillaController extends Controller
             $administrator,
             [(int) $horario->id_cliente]
         );
-        $estadoAnterior = (bool) $horario->activo;
-        $estadoNuevo    = (bool) $data['activo'];
-        $horario->update([
-            'activo' => $estadoNuevo,
-        ]);
+        $horario = DB::connection('portal_main')->transaction(function () use (
+            $horario, $data, $administrator, $request
+        ) {
+            $horario = ChecadorHorarioPlantilla::query()
+                ->where('id', $horario->id)
+                ->where('id_portal', (int) $administrator->id_portal)
+                ->where('id_cliente', (int) $horario->id_cliente)
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        $horario->load('detalles');
-        $this->auditoria->registrar([
-            'id_portal'        => (int) $administrator->id_portal,
-            'id_cliente'       => (int) $horario->id_cliente,
-            'actor_tipo'       => 'administrador',
-            'actor_id'         => (int) $administrator->id,
-            'actor_nombre'     => $this->administratorName($administrator),
-            'modulo'           => 'comunicacion360',
-            'entidad_tipo'     => 'horario_checada',
-            'entidad_id'       => (int) $horario->id,
-            'accion'           => 'cambiar_estado',
-            'resultado'        => 'exitoso',
-            'descripcion'      => $estadoNuevo
-                ? 'Horario de checada activado.'
-                : 'Horario de checada desactivado.',
-            'datos_anteriores' => [
-                'activo' => $estadoAnterior,
-            ],
-            'datos_nuevos'     => [
+            $estadoAnterior = (bool) $horario->activo;
+            $estadoNuevo    = (bool) $data['activo'];
+            $horario->update([
                 'activo' => $estadoNuevo,
-            ],
-        ], $request);
+            ]);
+
+            $horario->load('detalles');
+            $this->auditoria->registrarObligatorio([
+                'id_portal'        => (int) $administrator->id_portal,
+                'id_cliente'       => (int) $horario->id_cliente,
+                'actor_tipo'       => 'administrador',
+                'actor_id'         => (int) $administrator->id,
+                'actor_nombre'     => $this->administratorName($administrator),
+                'modulo'           => 'comunicacion360',
+                'entidad_tipo'     => 'horario_checada',
+                'entidad_id'       => (int) $horario->id,
+                'accion'           => 'cambiar_estado',
+                'resultado'        => 'exitoso',
+                'descripcion'      => $estadoNuevo
+                    ? 'Horario de checada activado.'
+                    : 'Horario de checada desactivado.',
+                'datos_anteriores' => [
+                    'activo' => $estadoAnterior,
+                ],
+                'datos_nuevos'     => [
+                    'activo' => $estadoNuevo,
+                ],
+            ], $request);
+
+            return $horario;
+        });
+
         return response()->json([
             'ok'      => true,
             'message' => $data['activo']
