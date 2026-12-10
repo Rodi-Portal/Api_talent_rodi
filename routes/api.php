@@ -452,8 +452,16 @@ Route::middleware(['api'])->group(function () {
     Route::get('/download-template-general', [CsvController::class, 'downloadTemplateGeneral']); // plantilla  para   carga  y actualizacion de general info
     Route::post('/upload-general-info', [CsvController::class, 'importGeneralInfo']);            // cargar plantilla general info  uploadLaboralesInfo
 
-    Route::get('/download-template-laborales', [CsvController::class, 'downloadTemplateLaboral']); // cargar plantilla laborales
-    Route::post('/upload-laborales-info', [CsvController::class, 'uploadLaboralesInfo']);
+    Route::get('/download-template-laborales', [CsvController::class, 'downloadTemplateLaboral'])->middleware([
+        'auth:sanctum',
+        'admin.session',
+        'admin.permission:empleados.expediente.laborales.descargar_plantilla',
+    ]); // cargar plantilla laborales
+    Route::post('/upload-laborales-info', [CsvController::class, 'uploadLaboralesInfo'])->middleware([
+        'auth:sanctum',
+        'admin.session',
+        'admin.permission:empleados.expediente.laborales.carga_masiva',
+    ]);
 
     // Ruta para la importación de empleados desde un archivo CSV o Excel
     Route::post('/empleados/importar', [CsvController::class, 'import']);

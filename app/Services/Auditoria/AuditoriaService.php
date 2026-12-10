@@ -12,13 +12,21 @@ use Throwable;
 
 class AuditoriaService
 {
-    /**
-     * Registra un evento funcional sin interrumpir la acción principal
-     * si la escritura de auditoría falla.
-     */
+    /** El llamador debe usar la misma transacción que la operación crítica. */
+    public function registrarObligatorio(array $evento, ?Request $request = null): AuditoriaEvento
+    {
+        $registro = $this->registrar($evento, $request, true);
+        if ($registro === null) {
+            throw new \RuntimeException('No se pudo registrar la auditoría obligatoria.');
+        }
+        return $registro;
+    }
+
+    /** Registra un evento sin interrumpir la acción principal por defecto. */
     public function registrar(
         array $evento,
-        ?Request $request = null
+        ?Request $request = null,
+        bool $obligatorio = false
     ): ?AuditoriaEvento {
         try {
             $this->validarEvento($evento);
@@ -120,7 +128,7 @@ class AuditoriaService
                     'entidad_id' =>
                         $evento['entidad_id'] ?? null,
                     'accion' => $evento['accion'] ?? null,
-                    'message' => $exception->getMessage(),
+                    'message' => $obligatorio ? get_class($exception) : $exception->getMessage(),
                 ]
             );
 

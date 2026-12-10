@@ -32,6 +32,7 @@ class LaboralesEmpleado extends Model
         'periodicidad_pago_sat',
 
         'horas_dia',
+        'horas_semana',
         'grupo_nomina',
         'dias_descanso',
         'vacaciones_disponibles',

@@ -8,6 +8,7 @@ use App\Models\LaboralesEmpleado;
 use App\Models\PeriodoNomina;
 use App\Models\PreNominaEmpleado;
 use App\Services\Auth\AdminClientScopeService;
+use App\Services\Empleados\LaboralesEscrituraService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -102,8 +103,6 @@ class LaboralesController extends Controller
      */
     public function guardarDatosLaborales(Request $request)
     {
-        // Log inicial: datos recibidos
-        \Log::info('Datos recibidos en guardarDatosLaborales', $request->all());
 
         // Validación
         try {
@@ -111,6 +110,7 @@ class LaboralesController extends Controller
                 'id_empleado'           => 'required|exists:portal_main.empleados,id',
                 'grupoNomina'           => 'string|max:255',
                 'horasDia'              => 'numeric|min:0',
+                'horasSemana'           => 'sometimes|nullable|numeric|min:0|max:168|decimal:0,2',
                 'diasAguinaldo'         => 'numeric|min:0',
                 'descuentoAusencia'     => 'numeric|min:0',
                 'descuentoAusenciaA'    => 'nullable|numeric|min:0',
@@ -141,7 +141,6 @@ class LaboralesController extends Controller
         } catch (\Illuminate\Validation\ValidationException $e) {
             \Log::error('Error de validación en guardarDatosLaborales', [
                 'errores' => $e->errors(),
-                'input'   => $request->all(),
             ]);
             return response()->json(['message' => 'Error de validación', 'errors' => $e->errors()], 422);
         }
@@ -158,10 +157,12 @@ class LaboralesController extends Controller
 
         try {
             // Guardar datos laborales
-            $empleado->laborales()->create([
+            app(LaboralesEscrituraService::class)->guardar(
+                $this->administrator($request), (int) $empleado->id, (int) $empleado->id_cliente, [
                 'id_empleado'            => $request->id_empleado,
                 'grupo_nomina'           => $request->grupoNomina,
                 'horas_dia'              => $request->horasDia,
+                ...($request->exists('horasSemana') ? ['horas_semana' => $request->input('horasSemana')] : []),
                 'dias_aguinaldo'         => $request->diasAguinaldo,
                 'descuento_ausencia'     => $request->descuentoAusencia,
                 'descuento_ausencia_a'   => $request->descuentoAusenciaA ?? null,
@@ -188,15 +189,16 @@ class LaboralesController extends Controller
                 'sindicato'              => $request->sindicato,
                 'vacaciones_disponibles' => $request->vacacionesDisponibles,
                 'dias_descanso'          => json_encode($request->diasDescanso), // Guardar los días de descanso como un JSON
-            ]);
+            ], 'individual', 'crear', $request);
             \Log::info('Datos laborales guardados correctamente para empleado', ['id_empleado' => $request->id_empleado]);
             return response()->json(['message' => 'Datos laborales guardados correctamente'], 201);
 
-        } catch (\Exception $ex) {
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface | AuthorizationException | \Illuminate\Validation\ValidationException $ex) {
+            throw $ex;
+        } catch (\Throwable $ex) {
             \Log::error('Error guardando datos laborales', [
                 'id_empleado' => $request->id_empleado,
-                'error'       => $ex->getMessage(),
-                'input'       => $request->all(),
+                'error_tipo'  => get_class($ex),
             ]);
             return response()->json(['message' => 'Error interno al guardar datos laborales'], 500);
         }
@@ -211,11 +213,11 @@ class LaboralesController extends Controller
      */
     public function actualizarDatosLaborales(Request $request, $id_empleado)
     {
-        //  Log::info('Datos recibidos: ', $request->all());
         $request->validate([
             'id_empleado'           => 'required|exists:portal_main.empleados,id',
             'grupoNomina'           => 'string|max:255',
             'horasDia'              => 'required|numeric|min:0',
+            'horasSemana'           => 'sometimes|nullable|numeric|min:0|max:168|decimal:0,2',
             'diasAguinaldo'         => 'required|numeric|min:0',
             'descuentoAusencia'     => 'required|numeric|min:0',
             'descuentoAusenciaA'    => 'nullable|numeric|min:0',
@@ -257,16 +259,11 @@ class LaboralesController extends Controller
             return response()->json(['message' => 'Empleado no encontrado'], 404);
         }
 
-        // Verificar si tiene datos laborales
-        if (! $empleado->laborales) {
-            return response()->json(['message' => 'No hay datos laborales para actualizar'], 404);
-        }
-
-        // Actualizar datos laborales
-        $empleado->laborales()->update([
+        $values = [
             'id_empleado'            => $request->id_empleado,
             'grupo_nomina'           => $request->grupoNomina,
             'horas_dia'              => $request->horasDia,
+            ...($request->exists('horasSemana') ? ['horas_semana' => $request->input('horasSemana')] : []),
             'dias_aguinaldo'         => $request->diasAguinaldo,
             'descuento_ausencia'     => $request->descuentoAusencia,
             'descuento_ausencia_a'   => $request->descuentoAusenciaA ?? null,
@@ -282,21 +279,51 @@ class LaboralesController extends Controller
             'sueldo_mes'             => $request->sueldoMes,
             'tipo_contrato'          => $request->tipoContrato,
             'tipo_jornada'           => $request->tipoJornada,
-            'tipo_contrato_sat'      => array_key_exists("tipoContratoSat", $request->all()) ? $request->input("tipoContratoSat") : $empleado->laborales->tipo_contrato_sat,
-            'tipo_regimen_sat'       => $request->tipoRegimenSat ?? $empleado->laborales->tipo_regimen_sat,
-            'tipo_jornada_sat'       => $request->tipoJornadaSat ?? $empleado->laborales->tipo_jornada_sat,
-            'periodicidad_pago_sat'  => $request->periodicidadPagoSat ?? $empleado->laborales->periodicidad_pago_sat,
+            'tipo_contrato_sat'      => $request->input("tipoContratoSat"),
+            'tipo_regimen_sat'       => $request->tipoRegimenSat,
+            'tipo_jornada_sat'       => $request->tipoJornadaSat,
+            'periodicidad_pago_sat'  => $request->periodicidadPagoSat,
 
             'prestamo_pendiente'     => $request->prestamoPendiente,
             'tipo_regimen'           => $request->tipoRegimen,
             'sindicato'              => $request->sindicato,
             'vacaciones_disponibles' => $request->vacacionesDisponibles,
             'dias_descanso'          => json_encode($request->diasDescanso),
-        ]);
+        ];
+        if (!array_key_exists('tipoContratoSat', $request->all())) {
+            unset($values['tipo_contrato_sat']);
+        }
+        foreach (['tipo_regimen_sat', 'tipo_jornada_sat', 'periodicidad_pago_sat'] as $key) {
+            if ($values[$key] === null) {
+                unset($values[$key]);
+            }
+        }
+        try {
+            app(LaboralesEscrituraService::class)->guardar(
+                $this->administrator($request), (int) $empleado->id, (int) $empleado->id_cliente,
+                $values, 'individual', 'actualizar', $request
+            );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface | AuthorizationException | \Illuminate\Validation\ValidationException $ex) {
+            throw $ex;
+        } catch (\Throwable $ex) {
+            Log::error('Error actualizando datos laborales', ['error_tipo' => get_class($ex)]);
+            return response()->json(['message' => 'No se pudieron actualizar los datos laborales.'], 500);
+        }
         return response()->json(['message' => 'Datos laborales actualizados correctamente'], 200);
     }
 
-    public function guardarPrenomina(Request $request)
+    // El periodo se bloquea dentro de la transacción para serializar guardados
+    // individuales y masivos. Guardar nunca cambia saldos ni incidencias.
+    private function lockPrenominaPeriod(int $periodoId, int $portalId): PeriodoNomina
+    {
+        return PeriodoNomina::query()
+            ->where('id', $periodoId)
+            ->where('id_portal', $portalId)
+            ->lockForUpdate()
+            ->firstOrFail();
+    }
+
+    private function persistPrenomina(int $employeeId, PeriodoNomina $periodo, array $values, LaboralesEmpleado $laborales, string $codigoEmpleado): PreNominaEmpleado
     {
         Log::info('Datos recibidos: ', $request->all());
 

@@ -77,7 +77,7 @@ class EmpleadosLaboralesExport implements FromCollection, WithHeadings, WithStyl
                     // A: ID (la tengo oculta en AfterSheet; quita la línea si quieres verla)
                     $val($item->id ?? null),
 
-                    // B–AD: en el mismo orden de headings()
+                    // B–AE: en el mismo orden de headings()
                     $val($item->id_empleado ?? null),
                     $val($item->nombre_completo ?? null),
                     $val($descContrato),
@@ -85,6 +85,7 @@ class EmpleadosLaboralesExport implements FromCollection, WithHeadings, WithStyl
                     $val($descRegimen),
                     $val($descJornada),
                     $val($item->horas_dia ?? null),
+                    isset($item->horas_semana) ? number_format((float) $item->horas_semana, 2, '.', '') : null, // I
                     $val($item->grupo_nomina ?? null),
                     $val($descPerio),
                     $val($item->sindicato ?? null),
@@ -101,7 +102,7 @@ class EmpleadosLaboralesExport implements FromCollection, WithHeadings, WithStyl
                     $val($item->descuento_ausencia ?? null),
                     $val($item->descuento_ausencia_a ?? null),
 
-                    // Días de descanso (X–AD)
+                    // Días de descanso (Y–AE)
                     $siNo('Lunes'),
                     $siNo('Martes'),
                     $siNo('Miércoles'),
@@ -117,7 +118,7 @@ class EmpleadosLaboralesExport implements FromCollection, WithHeadings, WithStyl
     {
         return [
             'ID', 'ID Empleado', 'Nombre Completo', 'Tipo Contrato', 'Otro Tipo Contrato',
-            'Tipo Régimen', 'Tipo Jornada', 'Horas Día', 'Grupo Nómina', 'Periodicidad Pago',
+            'Tipo Régimen', 'Tipo Jornada', 'Horas Día', 'Horas Semana', 'Grupo Nómina', 'Periodicidad Pago',
             'Pertenece Sindicato', 'Vacaciones Disponibles', 'Sueldo Diario', 'Sueldo Diario Asimilado',
             'Pago Día Festivo', 'Pago Día Festivo Asimilado', 'Pago Hora Extra', 'Pago Hora Extra Asimilado',
             'Días Aguinaldo', 'Prima Vacacional', 'Prestamo pendiente', 'Descuento Ausencia',
@@ -188,28 +189,27 @@ class EmpleadosLaboralesExport implements FromCollection, WithHeadings, WithStyl
                     $colIndex++;
                 }
 
-                // Validación para días de descanso
-                $columnasDias = [
-                    'Lunes'   => 'X', 'Martes'  => 'Y', 'Miércoles' => 'Z', 'Jueves' => 'AA',
-                    'Viernes' => 'AB', 'Sábado' => 'AC', 'Domingo'  => 'AD',
+                // Resolver las columnas desde los encabezados para mantener las listas
+                // alineadas incluso si cambia el orden de la plantilla.
+                $columnas = array_flip($this->headings());
+                $validaciones = [
+                    'Tipo Contrato' => '=tipo_contrato',
+                    'Tipo Régimen' => '=tipo_regimen',
+                    'Tipo Jornada' => '=tipo_jornada',
+                    'Periodicidad Pago' => '=periodicidad_pago',
+                    'Pertenece Sindicato' => '=sindicato',
+                    'Descanso - Lunes' => '"Sí,No"',
+                    'Descanso - Martes' => '"Sí,No"',
+                    'Descanso - Miércoles' => '"Sí,No"',
+                    'Descanso - Jueves' => '"Sí,No"',
+                    'Descanso - Viernes' => '"Sí,No"',
+                    'Descanso - Sábado' => '"Sí,No"',
+                    'Descanso - Domingo' => '"Sí,No"',
                 ];
-                foreach ($columnasDias as $col) {
+                foreach ($validaciones as $heading => $formula) {
+                    $col = Coordinate::stringFromColumnIndex($columnas[$heading] + 1);
                     for ($row = 2; $row <= $highestRow; $row++) {
-                        $this->aplicarValidacionLista($sheet, $col, $row, '"Sí,No"');
-                    }
-                }
-
-                // Validación para columnas mapeadas
-                $columnMap = [
-                    'D' => 'tipo_contrato',
-                    'F' => 'tipo_regimen',
-                    'G' => 'tipo_jornada',
-                    'J' => 'periodicidad_pago',
-                    'K' => 'sindicato',
-                ];
-                foreach ($columnMap as $col => $rangeName) {
-                    for ($row = 2; $row <= $highestRow; $row++) {
-                        $this->aplicarValidacionLista($sheet, $col, $row, "={$rangeName}");
+                        $this->aplicarValidacionLista($sheet, $col, $row, $formula);
                     }
                 }
 

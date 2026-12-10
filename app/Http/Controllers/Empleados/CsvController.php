@@ -404,14 +404,16 @@ class CsvController extends Controller
 
     public function downloadTemplateLaboral(Request $request)
     {
-        $id_cliente = $request->query('id_cliente');
-        if (! $id_cliente) {
-            Log::warning('No se proporcionó ID del cliente');
-            return response()->json(['error' => 'ID de cliente no proporcionado'], 400);
-        }
+        $request->validate(['id_cliente' => 'required|integer|min:1']);
+        $administrator = $request->user('sanctum');
+        abort_unless($administrator instanceof AdministradorAuth, 403);
+        $id_cliente = (int) $request->query('id_cliente');
+        $ids = app(AdminClientScopeService::class)->authorizeRequestedClients($administrator, [$id_cliente]);
+        abort_unless(in_array($id_cliente, array_map('intval', $ids), true), 403);
 
         $empleados = DB::connection('portal_main')->table('empleados')
             ->leftJoin('laborales_empleado as LAB', 'empleados.id', '=', 'LAB.id_empleado')
+            ->where('empleados.id_portal', (int) $administrator->id_portal)
             ->where('empleados.id_cliente', $id_cliente)
             ->where('empleados.status', 1)
             ->where('empleados.eliminado', 0)
@@ -426,6 +428,7 @@ class CsvController extends Controller
                 'LAB.tipo_regimen',
                 'LAB.tipo_jornada',
                 'LAB.horas_dia',
+                'LAB.horas_semana',
                 'LAB.grupo_nomina',
                 'LAB.periodicidad_pago',
                 'LAB.sindicato',
@@ -459,7 +462,7 @@ class CsvController extends Controller
     {
         $request->validate([
             'file'       => 'required|file|mimes:xlsx,xls,csv',
-            'id_cliente' => 'required|integer',
+            'id_cliente' => 'required|integer|min:1',
         ]);
 
         if (! $request->hasFile('file')) {
@@ -467,22 +470,36 @@ class CsvController extends Controller
         }
 
         $idCliente = (int) $request->input('id_cliente');
+        $administrator = $request->user('sanctum');
+        abort_unless($administrator instanceof AdministradorAuth, 403);
+        $ids = app(AdminClientScopeService::class)->authorizeRequestedClients($administrator, [$idCliente]);
+        abort_unless(in_array($idCliente, array_map('intval', $ids), true), 403);
+
+        $request->attributes->set('auditoria_request_id', (string) \Illuminate\Support\Str::uuid());
 
         try {
             // Mejor por el contenedor (respeta bindings/config)
             $sat = app(SatCatalogosService::class);
 
-            Excel::import(
-                new EmpleadosLaboralesImport($idCliente, $sat),
-                $request->file('file'),
-                ExcelExcel::XLSX
-            );
+            DB::connection('portal_main')->transaction(function () use ($idCliente, $sat, $administrator, $request) {
+                Excel::import(
+                    new EmpleadosLaboralesImport($idCliente, $sat, $administrator, $request),
+                    $request->file('file'),
+                    ExcelExcel::XLSX
+                );
+            });
 
             return response()->json(['message' => 'Importación completada correctamente.'], 200);
 
         } catch (\Throwable $e) {
-            \Log::error('uploadLaboralesInfo error', ['msg' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
-            return response()->json(['error' => 'Error al procesar el archivo: ' . $e->getMessage()], 500);
+            Log::error('uploadLaboralesInfo error', ['error_tipo' => get_class($e)]);
+            if ($e instanceof \Illuminate\Validation\ValidationException && isset($e->errors()['horasSemana'])) {
+                return response()->json(['error' => $e->errors()['horasSemana'][0]], 422);
+            }
+            if ($e->getMessage() === 'import_employee_identifier_mismatch') {
+                return response()->json(['error' => 'import_employee_identifier_mismatch'], 422);
+            }
+            return response()->json(['error' => 'No se pudo completar la importación. No se guardaron los cambios.'], 422);
         }
     }
 

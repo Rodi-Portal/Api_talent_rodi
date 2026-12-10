@@ -2,6 +2,10 @@
 namespace App\Imports;
 
 use App\Models\Empleado;
+use App\Models\Auth\AdministradorAuth;
+use App\Services\Empleados\LaboralesEscrituraService;
+use App\Services\Empleados\HorasSemanales;
+use Illuminate\Http\Request;
 use App\Models\LaboralesEmpleado;
 use App\Services\SatCatalogosService;
 use Maatwebsite\Excel\Concerns\OnEachRow;
@@ -16,7 +20,8 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
     protected int $idCliente;
     protected SatCatalogosService $sat;
 
-    public function __construct(int $idCliente, SatCatalogosService $sat)
+    public function __construct(int $idCliente, SatCatalogosService $sat,
+        private AdministradorAuth $administrator, private Request $request)
     {
         $this->idCliente = $idCliente;
         $this->sat       = $sat;
@@ -195,7 +200,12 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
             return;
         }
 
-        $empleado = Empleado::find($empleadoId);
+        $empleado = Empleado::query()
+            ->where('id', $empleadoId)
+            ->where('id_portal', (int) $this->administrator->id_portal)
+            ->where('id_cliente', $this->idCliente)
+            ->where('status', 1)->where('eliminado', 0)
+            ->lockForUpdate()->first();
 
         if (! $empleado || (int) $empleado->id_cliente !== (int) $this->idCliente) {
             throw new \Exception(
@@ -304,8 +314,8 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
             }
         }
 
-        LaboralesEmpleado::updateOrCreate(
-            ['id_empleado' => (int) $empleadoId],
+        app(LaboralesEscrituraService::class)->guardar(
+            $this->administrator, (int) $empleadoId, $this->idCliente,
             [
                 // Legacy (estos 3 pueden ir como descripción: caben en tus columnas)
                 'tipo_contrato'          => $descripcionContratoImport,
@@ -325,6 +335,7 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
                 // Resto igual
                 'otro_tipo_contrato'     => $otroContratoImport,
                 'horas_dia'              => $clean($row['horas_dia'] ?? null),
+                ...HorasSemanales::desdeImportacion($row['horas_semana'] ?? null),
                 'grupo_nomina'           => $clean($row['grupo_nomina'] ?? null),
                 'sindicato'              => $sindicato,
                 'vacaciones_disponibles' => $clean($row['vacaciones_disponibles'] ?? null),
@@ -340,7 +351,7 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
                 'descuento_ausencia'     => $this->numericOrNull($row['descuento_ausencia'] ?? null, $row),
                 'descuento_ausencia_a'   => $this->numericOrNull($row['descuento_ausencia_asimilado'] ?? null, $row),
                 'dias_descanso'          => json_encode($diasDescanso),
-            ]
+            ], 'masiva', 'guardar', $this->request
         );
 
     }
@@ -396,7 +407,7 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
 
         // Seguridad
         if (! preg_match('/^[0-9\.\+\-\*\/\(\) ]+$/', $expr)) {
-            \Log::warning("Fórmula insegura detectada: $expr");
+            \Log::warning('Fórmula laboral no válida.');
             return null;
         }
 
@@ -404,7 +415,7 @@ class EmpleadosLaboralesImport implements OnEachRow, WithHeadingRow, WithCalcula
             $result = eval("return ($expr);");
             return is_numeric($result) ? (float) $result : null;
         } catch (\Throwable $e) {
-            \Log::warning("Error evaluando fórmula: $formula → $expr");
+            \Log::warning('Error evaluando fórmula laboral.');
             return null;
         }
     }
