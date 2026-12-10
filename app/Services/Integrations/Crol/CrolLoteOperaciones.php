@@ -24,6 +24,7 @@ final class CrolLoteOperaciones
     {
         abort_if((int)$admin->status !== 1 || (int)$admin->eliminado !== 0 || (int)$admin->id_portal <= 0, 403);
         abort_unless(app(PermissionService::class)->canAdminGlobal((int)$admin->id, (int)$admin->id_rol, 'integraciones.crol.organizacion.crear'), 403);
+        app(PortalCrolContextService::class)->obtener((int)$admin->id_portal);
         $ids = app(AdminClientScopeService::class)->authorizeRequestedClients($admin, [$cliente]);
         abort_unless(count($ids) === 1 && (int)$ids[0] === $cliente, 403);
         abort_unless(ClienteTalent::query()->where('id',$cliente)->where('id_portal',(int)$admin->id_portal)->where('status',1)->where('eliminado',0)->exists(), 403);
