@@ -1291,6 +1291,13 @@ Route::middleware(['api'])->group(function () {
                 'admin.permission:comunicacion.checador.importar'
             );
 
+            Route::post(
+                'import/analizar',
+                [ChecadorController::class, 'analizarImportacion']
+            )->middleware(
+                'admin.permission:comunicacion.checador.importar'
+            );
+
             Route::get(
                 'ultimo-dia',
                 [ChecadasController::class, 'ultimoDiaChecadas']
