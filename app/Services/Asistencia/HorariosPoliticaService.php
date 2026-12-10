@@ -74,7 +74,7 @@ final class HorariosPoliticaService
         // En esta etapa solo se permite una sucursal inequívoca, no portal ni múltiples.
         $ids = $db->table('politica_asistencia_cliente')->where('id_politica_asistencia', $id)->pluck('id_cliente')->map(fn($x)=>(int)$x)->unique()->values()->all();
         $cliente = (int)$p->id_cliente;
-        if ($p->scope !== 'SUCURSAL' || $cliente <= 0 || ($ids && $ids !== [$cliente]) || $p->id_empleado !== null || $p->id_departamento !== null) {
+        if ($p->scope !== 'SUCURSAL' || $cliente <= 0 || ($ids && $ids !== [$cliente]) || $p->id_empleado !== null) {
             throw ValidationException::withMessages(['politica'=>'Selecciona una política de una sola sucursal, sin excepciones de empleado o departamento.']);
         }
         $this->scope->authorizeRequestedClients($admin, [$cliente]);
