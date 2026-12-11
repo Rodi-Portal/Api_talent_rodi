@@ -24,7 +24,7 @@ final class CentroAsistenciaInterna
             ->orderBy('nombre')->orderBy('paterno')->orderBy('id')->paginate(25,['id','id_empleado','nombre','paterno','materno','fecha_ingreso','fecha_salida'],'page',$pagina);
         $ids=$empleados->getCollection()->pluck('id')->map(fn($v)=>(int)$v)->all();
         $dias=[]; for($d=new \DateTimeImmutable($desde);$d->format('Y-m-d')<=$hasta;$d=$d->modify('+1 day')) $dias[]=$d->format('Y-m-d');
-        $movs=$db->table('checadas')->where('id_portal',$portal)->where('id_cliente',$cliente)->whereIn('id_empleado',$ids)->whereBetween('check_time',[$anterior.' 00:00:00',$hasta.' 23:59:59'])->orderBy('check_time')->orderBy('id')->limit(30001)->get(['id','id_portal','id_cliente','id_empleado','id_asignacion','fecha','check_time','tipo','clase','origen','timezone','estatus_validacion']);
+        $movs=$db->table('checadas')->where('id_portal',$portal)->where('id_cliente',$cliente)->whereIn('id_empleado',$ids)->whereBetween('check_time',[$anterior.' 00:00:00',$hasta.' 23:59:59'])->orderBy('check_time')->orderBy('id')->limit(30001)->get(['id','id_portal','id_cliente','id_empleado','id_asignacion','fecha','check_time','tipo','clase','origen','timezone','estatus_validacion','observacion']);
         if ($movs->count()>30000) throw ValidationException::withMessages(['periodo'=>'Demasiadas checadas; consulta un periodo menor o un empleado.']);
         $porDia=[]; foreach($movs as $m) $porDia[(int)$m->id_empleado][substr($m->check_time,0,10)][]=(array)$m;
         $asignaciones=$db->table(AsignacionHorarioInternaService::TABLE)->where('id_portal',$portal)->where('id_cliente',$cliente)->whereIn('id_empleado',[0,...$ids])->where('vigente_desde','<=',$hasta)->where(fn($q)=>$q->whereNull('vigente_hasta')->orWhere('vigente_hasta','>=',$anterior))->limit(10001)->get();
@@ -90,6 +90,9 @@ final class CentroAsistenciaInterna
                 if (!$m && $fueraVigencia) continue;
                 $f=$festivos->get($fecha,collect())->map(fn($r)=>(array)$r)->all();
                 $r=EvaluadorJornadaInterna::evaluar($fecha,$h,$m,$f,$ambigua||$fueraVigencia);
+                // La observación se usa en el servidor; no ampliar la exposición de datos originales.
+                foreach ($r['movimientos'] as &$movimiento) unset($movimiento['observacion']);
+                unset($movimiento);
                 if ($fueraVigencia) $r['avisos'][]='vigencia_empleado';
                 if ($m) $resumen['jornadas_con_checadas']++; else $resumen['sin_checadas']++;
                 if ($r['estado']==='registros_completos') $resumen['registros_completos']++;

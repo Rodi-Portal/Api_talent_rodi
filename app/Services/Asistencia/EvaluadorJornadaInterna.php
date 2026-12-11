@@ -113,6 +113,27 @@ final class EvaluadorJornadaInterna
         return $r;
     }
 
+    /** Interpretar únicamente motivos generados por MiPortal; jamás cambiar la captura. */
+    private static function retardoMiPortal(array $m, bool $primeraEntrada): array
+    {
+        $r=['segundos'=>null,'solo_retardo'=>false];
+        if (!$primeraEntrada || ($m['origen']??null)!=='geoloc' ||
+            ($m['estatus_validacion']??null)!=='advertida' ||
+            ($m['tipo']??null)!=='in' || ($m['clase']??null)!=='work' ||
+            !is_string($m['observacion']??null)) return $r;
+        $partes=array_map('trim',explode('|',$m['observacion']));
+        // La observación del servidor contiene el motivo original y el evento.
+        // Motivos desconocidos o adicionales conservan la revisión de captura.
+        if (!in_array($partes[0]??null,['late_checkin_registered','valid_qr_for_employee'],true)) return $r;
+        $eventos=[];
+        foreach (array_slice($partes,1) as $parte) {
+            if (preg_match('/^Retardo de ([1-9][0-9]{0,3}) minutos\. Evento calendario #[1-9][0-9]*$/D',$parte,$match)
+                && (int)$match[1]<=1440) $eventos[]=(int)$match[1];
+        }
+        if (count($eventos)!==1) return $r;
+        return ['segundos'=>$eventos[0]*60,'solo_retardo'=>count($partes)===2];
+    }
+
     /** La duración es evidencia de intervalos, no tiempo efectivo ni base de pago. */
     public static function evaluar(string $fecha, array $horario, array $movs, array $festivos=[], bool $limiteAmbiguo=false): array
     {
@@ -143,11 +164,21 @@ final class EvaluadorJornadaInterna
         if ($festivos) $flags[]='festivo_configurado';
         if (!$movs) {
             $flags[]='sin_checadas';
-            return ['estado'=>$hs==='descanso'&&!$limiteAmbiguo&&($horario['historico_confirmado']??true)?'descanso':'sin_checadas','avisos'=>$flags,'entrada'=>null,'salida'=>null,'segundos_registrados'=>null,'segundos_retardo'=>null,'segundos_salida_anticipada'=>null,'segundos_adicionales'=>null,'intervalos'=>[],'pausas'=>[],'movimientos'=>[],'descanso'=>self::descanso($horario,null,[],[],null,null,$flags)];
+            return ['estado'=>$hs==='descanso'&&!$limiteAmbiguo&&($horario['historico_confirmado']??true)?'descanso':'sin_checadas','avisos'=>$flags,'entrada'=>null,'salida'=>null,'segundos_registrados'=>null,'segundos_retardo'=>null,'retardo_origen'=>null,'segundos_salida_anticipada'=>null,'segundos_adicionales'=>null,'intervalos'=>[],'pausas'=>[],'movimientos'=>[],'descanso'=>self::descanso($horario,null,[],[],null,null,$flags)];
         }
         $zonas=[]; $sinZona=false; $observadaEntrada=null; $observadaSalida=null;
+        $retardoRegistrado=null; $primeraEntrada=true;
         foreach ($movs as $m) {
-            if ($m['clase']==='work' && $m['tipo']==='in') $observadaEntrada??=substr($m['check_time'],11);
+            $esEntrada=$m['clase']==='work' && $m['tipo']==='in';
+            if ($esEntrada) $observadaEntrada??=substr($m['check_time'],11);
+            if (($m['estatus_validacion']??null)==='advertida') {
+                $incidencia=self::retardoMiPortal($m,$primeraEntrada && $esEntrada);
+                if ($incidencia['segundos']!==null && (string)($m['fecha']??'')===$fecha && substr($m['check_time'],0,10)===$fecha && self::hora(substr($m['check_time'],11))!==null) {
+                    $retardoRegistrado=$incidencia['segundos'];
+                    if (!$incidencia['solo_retardo']) $flags[]='validacion_advertida';
+                } else $flags[]='validacion_advertida';
+            }
+            if ($esEntrada) $primeraEntrada=false;
             if ($m['clase']==='work' && $m['tipo']==='out') $observadaSalida=substr($m['check_time'],11);
         }
         foreach ($movs as $m) {
@@ -158,7 +189,6 @@ final class EvaluadorJornadaInterna
             $pendienteArchivo=($m['estatus_validacion']??null)==='pendiente' && in_array($m['origen']??null,['excel','csv'],true);
             if ($pendienteArchivo) $flags[]='archivo_sin_validacion_captura';
             if (($m['estatus_validacion']??null)==='rechazada' || (($m['estatus_validacion']??null)==='pendiente' && !$pendienteArchivo)) { $flags[]='validacion_pendiente'; $consistente=false; break; }
-            if (($m['estatus_validacion']??null)==='advertida') $flags[]='validacion_advertida';
             $tipo=$m['tipo']; $clase=$m['clase'];
             if ($tipo==='in' && $clase==='work' && $inicio===null && $pausa===null) {
                 $inicio=$hora; $entrada??=$hora;
@@ -193,21 +223,27 @@ final class EvaluadorJornadaInterna
         }
         if ($hs==='descanso' && ($horario['historico_confirmado']??true)) $flags[]='movimientos_en_descanso';
         $segundos=$consistente && !$limiteAmbiguo && in_array($hs,['diurno','descanso','sin_horario'],true)?$seg:null;
-        $retardo=$temprana=$adicional=null;
+        $retardo=$retardoRegistrado; $temprana=$adicional=null;
+        $retardoOrigen=$retardoRegistrado!==null?'miportal_registrado':null;
         if ($segundos!==null && $hs==='diurno' && ($horario['historico_confirmado']??true) && !$festivos && !in_array('validacion_advertida',$flags,true)) {
             $delta=self::segundos($entrada)-self::segundos($horario['entrada']);
-            $retardo=$delta>$horario['tolerancia_entrada']*60?$delta:0;
+            // MiPortal registra minutos completos por encima de la tolerancia.
+            if ($retardoRegistrado===null) {
+                $retardo=intdiv(max(0,$delta-$horario['tolerancia_entrada']*60),60)*60;
+                $retardoOrigen='horario_confirmado';
+            }
             $delta=self::segundos($horario['salida'])-self::segundos($salida);
             $temprana=$delta>$horario['tolerancia_salida']*60?$delta:0;
             $adicional=0;
             foreach ($intervalos as $i) $adicional+=max(0,self::segundos($i['hasta'])-max(self::segundos($i['desde']),self::segundos($horario['salida'])));
-            if ($retardo) $flags[]='retardo';
             if ($temprana) $flags[]='salida_anticipada';
             if ($adicional) $flags[]='tiempo_adicional';
         }
+        if ($retardo>0) $flags[]='retardo';
+        // Las incidencias descriptivas no son problemas de integridad.
         // No publicar intervalos parciales como totales. Mostrar siempre la evidencia original.
-        $alertas=array_diff($flags,['archivo_sin_validacion_captura','hora_reportada','horario_miportal_referencia']);
+        $alertas=array_diff($flags,['archivo_sin_validacion_captura','hora_reportada','horario_miportal_referencia','retardo','salida_anticipada','tiempo_adicional']);
         $estado=$segundos===null?'revision':($hs==='sin_horario'?'sin_horario':($alertas?'revision':'registros_completos'));
-        return ['estado'=>$estado,'avisos'=>array_values(array_unique($flags)),'entrada'=>$observadaEntrada,'salida'=>$observadaSalida,'segundos_registrados'=>$segundos,'segundos_retardo'=>$retardo,'segundos_salida_anticipada'=>$temprana,'segundos_adicionales'=>$adicional,'intervalos'=>$segundos===null?[]:$intervalos,'pausas'=>$segundos===null?[]:$pausas,'movimientos'=>$movs,'descanso'=>self::descanso($horario,$segundos,$intervalos,$pausas,$entrada,$salida,$flags)];
+        return ['estado'=>$estado,'avisos'=>array_values(array_unique($flags)),'entrada'=>$observadaEntrada,'salida'=>$observadaSalida,'segundos_registrados'=>$segundos,'segundos_retardo'=>$retardo,'retardo_origen'=>$retardoOrigen,'segundos_salida_anticipada'=>$temprana,'segundos_adicionales'=>$adicional,'intervalos'=>$segundos===null?[]:$intervalos,'pausas'=>$segundos===null?[]:$pausas,'movimientos'=>$movs,'descanso'=>self::descanso($horario,$segundos,$intervalos,$pausas,$entrada,$salida,$flags)];
     }
 }
