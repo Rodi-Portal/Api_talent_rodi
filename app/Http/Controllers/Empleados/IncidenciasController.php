@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Empleados;
 use App\Http\Controllers\Controller;
 use App\Models\Auth\AdministradorAuth;
 use App\Services\Asistencia\ResolverPolitica;
+use App\Services\Asistencia\HorariosPoliticaService;
 use App\Services\Auth\AdminClientScopeService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Http\Request;
@@ -111,6 +112,20 @@ class IncidenciasController extends Controller
         }
 
         $empConsiderados = $authorizedEmployeeIds;
+
+        // No calcular retardos ni extras con el horario antiguo para períodos ya
+        // cubiertos por una vinculación nueva. Solo afecta esta vista administrativa.
+        $clientesEvaluados = $infoByEmp->pluck('id_cliente')->filter()->map(fn($id) => (int)$id)->unique()->values()->all();
+        if (HorariosPoliticaService::bloquearVistaPrevia($this->CONN, $portalId, $clientesEvaluados, $fi, $ff) ||
+            \App\Services\Asistencia\AsignacionHorarioInternaService::bloqueaPeriodo($this->CONN,$portalId,$clientesEvaluados,$empConsiderados,$fi,$ff)) {
+            return response()->json([
+                'ok' => false,
+                'code' => 'HORARIO_COMPARTIDO_PENDIENTE',
+                'message' => 'El periodo incluye horarios compartidos pendientes de integrar al cálculo de asistencia. No se generó una vista previa con las reglas antiguas.',
+                'items' => [],
+            ], 422);
+        }
+
 
         /* --------------------------------------------------------------------
      * 4) Calendario (JOIN eventos_option.name como tipo_txt)

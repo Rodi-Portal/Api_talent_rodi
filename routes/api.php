@@ -1299,6 +1299,13 @@ Route::middleware(['api'])->group(function () {
             );
 
             Route::get(
+                'asistencia/centro',
+                [\App\Http\Controllers\Comunicacion\CentroAsistenciaInternaController::class, 'index']
+            )->middleware(
+                'admin.permission:comunicacion.checador.ver'
+            );
+
+            Route::get(
                 'ultimo-dia',
                 [ChecadasController::class, 'ultimoDiaChecadas']
             )->middleware(
