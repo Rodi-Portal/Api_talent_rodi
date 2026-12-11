@@ -23,7 +23,7 @@ final class HorarioMiPortalReferencia
                 $audit=self::auditada($referenciada,$referencia,$versiones,$movimientos,$fecha,$zonaAudit);
                 if ($audit) {
                     $comparar=self::adaptar($audit['snapshot'],$referenciada,$empleado,$fecha);
-                    foreach (['estado','timezone','entrada','salida','tolerancia_entrada','tolerancia_salida'] as $k) {
+                    foreach (['estado','timezone','entrada','salida','tolerancia_entrada','tolerancia_salida','segundos_descanso_configurado'] as $k) {
                         if (($interno[$k]??null)!==($comparar[$k]??null)) return $ambiguo;
                     }
                 }

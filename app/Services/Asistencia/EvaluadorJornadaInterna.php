@@ -33,7 +33,15 @@ final class EvaluadorJornadaInterna
         $estado=$salida<$entrada?'nocturno':((!empty($d['descanso_inicio']) || !empty($d['descanso_fin']))?'horario_especial':'diurno');
         $inicio=new \DateTimeImmutable($fecha.' 00:00:00',$tz); $fin=$inicio->modify('+1 day');
         if ($fin->getTimestamp()-$inicio->getTimestamp()!==86400) $estado='cambio_horario';
-        return ['estado'=>$estado,'entrada'=>$entrada,'salida'=>$salida,'tolerancia_entrada'=>$te,'tolerancia_salida'=>$ts]+$base;
+        // Exponer el descanso de la misma versión que aportó la entrada/salida.
+        $permite=$h['permite_descanso']??null;
+        $minutos=filter_var($h['minutos_descanso_permitidos']??null,FILTER_VALIDATE_INT);
+        $descanso=null;
+        if (in_array($permite,[0,1,'0','1',false,true],true)) {
+            if (!(bool)$permite) $descanso=0;
+            elseif ($minutos!==false && $minutos>=0 && $minutos<=1440) $descanso=$minutos*60;
+        }
+        return ['estado'=>$estado,'entrada'=>$entrada,'salida'=>$salida,'tolerancia_entrada'=>$te,'tolerancia_salida'=>$ts,'segundos_descanso_configurado'=>$descanso]+$base;
     }
 
     private static function hora(mixed $v): ?string
@@ -60,6 +68,49 @@ final class EvaluadorJornadaInterna
             if ($transicion['ts']<$b && $transicion['offset']!==$offset) return null;
         }
         return $offset;
+    }
+
+    /** Descriptivo: conservar la evidencia y separar el descanso supuesto del real. */
+    private static function descanso(array $horario, ?int $segundos, array $intervalos, array $pausas, ?string $entrada, ?string $salida, array $flags): array
+    {
+        $config=$horario['segundos_descanso_configurado']??null;
+        $r=['segundos_configurados'=>$config,'historico_confirmado'=>($horario['historico_confirmado']??true) && ($horario['estado']??null)==='diurno',
+            'segundos_presencia'=>null,'segundos_operativos'=>null,'segundos_comida'=>null,'segundos_descanso'=>null,
+            'segundos_personal'=>null,'segundos_traslado'=>null,'segundos_sin_clasificar'=>null,
+            'segundos_intermedios_en_horario'=>null,'segundos_estimados_adicionales_descanso'=>null,'segundos_netos_estimados'=>null,
+            'origen'=>'no_evaluable'];
+        if ($segundos===null || !$entrada || !$salida) return $r;
+        $presencia=self::segundos($salida)-self::segundos($entrada);
+        $totales=['meal'=>0,'break'=>0,'personal'=>0,'transfer'=>0];
+        foreach ($pausas as $p) $totales[$p['clase']]+=self::segundos($p['hasta'])-self::segundos($p['desde']);
+        $r['segundos_presencia']=$presencia;
+        $r['segundos_operativos']=$segundos+$totales['transfer'];
+        $r['segundos_comida']=$totales['meal'];
+        $r['segundos_descanso']=$totales['break'];
+        $r['segundos_personal']=$totales['personal'];
+        $r['segundos_traslado']=$totales['transfer'];
+        $r['segundos_sin_clasificar']=max(0,$presencia-$segundos-array_sum($totales));
+        // No descontar por segunda vez pausas ni huecos no clasificados. No hacer
+        // estimaciones sobre capturas advertidas, pendientes o días especiales.
+        if (($horario['estado']??null)!=='diurno' || !is_int($config) || $config<0 ||
+            array_intersect($flags,['validacion_advertida','archivo_sin_validacion_captura','hora_reportada','festivo_configurado'])) return $r;
+        $inicio=self::segundos($horario['entrada']); $fin=self::segundos($horario['salida']);
+        if ($fin<=$inicio || $config>=$fin-$inicio) return $r;
+        $interseccion=static fn($p)=>max(0,min($fin,self::segundos($p['hasta']))-max($inicio,self::segundos($p['desde'])));
+        $intermedios=0;
+        foreach ($pausas as $p) if (in_array($p['clase'],['meal','break','personal'],true)) $intermedios+=$interseccion($p);
+        $r['segundos_intermedios_en_horario']=$intermedios;
+        $faltante=max(0,$config-$intermedios);
+        // Un hueco entre pares work puede representar comida, pero no conocemos su clase.
+        if ($faltante>0 && $r['segundos_sin_clasificar']>0) { $r['origen']='huecos_sin_clasificar'; return $r; }
+        $trabajoNormal=0;
+        foreach ($intervalos as $i) $trabajoNormal+=$interseccion($i);
+        // Una pausa presunta nunca consume traslado ni tiempo fuera de jornada.
+        $estimado=min($faltante,$trabajoNormal);
+        $r['segundos_estimados_adicionales_descanso']=$estimado;
+        $r['segundos_netos_estimados']=$r['segundos_operativos']-$estimado;
+        $r['origen']=$estimado>0?($intermedios>0?'mixto':'configurado'):($intermedios>0?'registrado':'sin_descuento');
+        return $r;
     }
 
     /** La duración es evidencia de intervalos, no tiempo efectivo ni base de pago. */
@@ -92,7 +143,7 @@ final class EvaluadorJornadaInterna
         if ($festivos) $flags[]='festivo_configurado';
         if (!$movs) {
             $flags[]='sin_checadas';
-            return ['estado'=>$hs==='descanso'&&!$limiteAmbiguo&&($horario['historico_confirmado']??true)?'descanso':'sin_checadas','avisos'=>$flags,'entrada'=>null,'salida'=>null,'segundos_registrados'=>null,'segundos_retardo'=>null,'segundos_salida_anticipada'=>null,'segundos_adicionales'=>null,'intervalos'=>[],'pausas'=>[],'movimientos'=>[]];
+            return ['estado'=>$hs==='descanso'&&!$limiteAmbiguo&&($horario['historico_confirmado']??true)?'descanso':'sin_checadas','avisos'=>$flags,'entrada'=>null,'salida'=>null,'segundos_registrados'=>null,'segundos_retardo'=>null,'segundos_salida_anticipada'=>null,'segundos_adicionales'=>null,'intervalos'=>[],'pausas'=>[],'movimientos'=>[],'descanso'=>self::descanso($horario,null,[],[],null,null,$flags)];
         }
         $zonas=[]; $sinZona=false; $observadaEntrada=null; $observadaSalida=null;
         foreach ($movs as $m) {
@@ -157,6 +208,6 @@ final class EvaluadorJornadaInterna
         // No publicar intervalos parciales como totales. Mostrar siempre la evidencia original.
         $alertas=array_diff($flags,['archivo_sin_validacion_captura','hora_reportada','horario_miportal_referencia']);
         $estado=$segundos===null?'revision':($hs==='sin_horario'?'sin_horario':($alertas?'revision':'registros_completos'));
-        return ['estado'=>$estado,'avisos'=>array_values(array_unique($flags)),'entrada'=>$observadaEntrada,'salida'=>$observadaSalida,'segundos_registrados'=>$segundos,'segundos_retardo'=>$retardo,'segundos_salida_anticipada'=>$temprana,'segundos_adicionales'=>$adicional,'intervalos'=>$segundos===null?[]:$intervalos,'pausas'=>$segundos===null?[]:$pausas,'movimientos'=>$movs];
+        return ['estado'=>$estado,'avisos'=>array_values(array_unique($flags)),'entrada'=>$observadaEntrada,'salida'=>$observadaSalida,'segundos_registrados'=>$segundos,'segundos_retardo'=>$retardo,'segundos_salida_anticipada'=>$temprana,'segundos_adicionales'=>$adicional,'intervalos'=>$segundos===null?[]:$intervalos,'pausas'=>$segundos===null?[]:$pausas,'movimientos'=>$movs,'descanso'=>self::descanso($horario,$segundos,$intervalos,$pausas,$entrada,$salida,$flags)];
     }
 }
