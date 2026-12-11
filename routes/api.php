@@ -2534,6 +2534,9 @@ Route::prefix('integraciones/crol')
         // Lote persistente; conserva los middleware del grupo y el límite API global.
         Route::post('/empleados/lote/vista-previa', [\App\Http\Controllers\Api\Integrations\CrolEmpleadosLoteController::class, 'vistaPrevia']);
         Route::post('/empleados/lote/procesar', [\App\Http\Controllers\Api\Integrations\CrolEmpleadosLoteController::class, 'procesar']);
+        Route::get('/prenomina/{periodo}/revision', [\App\Http\Controllers\Api\Integrations\CrolPrenominaRevisionController::class, 'show'])
+            ->whereNumber('periodo')
+            ->middleware('admin.permission:comunicacion.nomina.prenomina.ver');
         Route::get('/empleados/lote/actual', [\App\Http\Controllers\Api\Integrations\CrolEmpleadosLoteController::class, 'actual']);
         Route::get('/empleados/lote/{id}', [\App\Http\Controllers\Api\Integrations\CrolEmpleadosLoteController::class, 'show'])->whereUuid('id');
         // Solo lectura, dentro del grupo CROL autenticado.

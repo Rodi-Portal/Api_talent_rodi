@@ -16,6 +16,15 @@ class TalentSafeIntegrationsApiClient
         );
     }
 
+    public function crolNominaConceptos(int $portalId): Response
+    {
+        return $this->request(
+            method: 'GET',
+            path: '/api/internal/crol/nomina/conceptos',
+            query: ['portal_id' => $portalId],
+        );
+    }
+
     public function crolEmpleadoCatalogosLaborales(int $portalId): Response
     {
         return $this->request(
