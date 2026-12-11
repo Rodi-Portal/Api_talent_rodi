@@ -8,7 +8,9 @@ use App\Models\LaboralesEmpleado;
 use App\Models\PeriodoNomina;
 use App\Models\PreNominaEmpleado;
 use App\Services\Auth\AdminClientScopeService;
+use App\Services\Nomina\PrenominaCalculator;
 use App\Services\Empleados\LaboralesEscrituraService;
+use App\Services\Nomina\PrenominaDiasPago;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -325,118 +327,155 @@ class LaboralesController extends Controller
 
     private function persistPrenomina(int $employeeId, PeriodoNomina $periodo, array $values, LaboralesEmpleado $laborales, string $codigoEmpleado): PreNominaEmpleado
     {
-        Log::info('Datos recibidos: ', $request->all());
+        $matches = PreNominaEmpleado::query()
+            ->where('id_empleado', $employeeId)
+            ->where('id_periodo_nomina', $periodo->id)
+            ->lockForUpdate()
+            ->limit(2)
+            ->get();
 
-        try {
-            $validated = $request->validate([
-                'idEmpleado'         => 'required|numeric',
-                'idPeriodo'          => 'required|numeric',
-                'sueldoBase'         => 'required|numeric',
-                'sueldoAsimilado'    => 'nullable|numeric',
-                'horasExtras'        => 'nullable|numeric',
-                'pagoHorasExtras'    => 'nullable|numeric',
-                'pagoHorasExtrasA'   => 'nullable|numeric',
-                'diasFestivos'       => 'nullable|numeric',
-                'pagoDiasFestivos'   => 'nullable|numeric',
-                'pagoDiasFestivosA'  => 'nullable|numeric',
-                'diasAusencias'      => 'nullable|numeric',
-                'aguinaldo'          => 'nullable|numeric',
-                'aguinaldoA'         => 'nullable|numeric',
-                'vacaciones'         => 'nullable|numeric',
-                'pagoVacaciones'     => 'nullable|numeric',
-                'pagoVacacionesA'    => 'nullable|numeric',
-                'primaVacacional'    => 'required|numeric',
-                'descuentoAusencia'  => 'nullable|numeric',
-                'descuentoAusenciaA' => 'nullable|numeric',
-                'prestamos'          => 'nullable|numeric',
-                'deduccionesExtras'  => 'nullable|json',
-                'prestacionesExtras' => 'nullable|json',
-                'totalPagar'         => 'required|numeric',
-                'totalPagarA'        => 'required|numeric',
-                'totalPagarT'        => 'required|numeric',
-            ]);
-        } catch (\Illuminate\Validation\ValidationException $e) {
-            Log::error('Error en validación: ', $e->errors());
-            return response()->json(['errors' => $e->errors()], 422);
+        if ($matches->count() > 1) {
+            abort(409, 'Existen registros duplicados de prenómina para un empleado del periodo.');
         }
-        $empleado = $this->authorizeEmployee(
-            $request,
-            (int) $validated['idEmpleado']
-        );
 
+        $registro = $matches->first() ?? new PreNominaEmpleado([
+            'id_empleado' => $employeeId,
+            'id_periodo_nomina' => $periodo->id,
+            'creacion' => now(),
+        ]);
+        // El sueldo del periodo es una referencia protegida, no un concepto editable.
+        // Si ya existe, conservar el importe histórico. En registros nuevos,
+        // usar los días base de pago que también devuelve la consulta de la hoja.
+        if (! $periodo->fecha_inicio || ! $periodo->fecha_fin || $periodo->fecha_fin->lt($periodo->fecha_inicio)) {
+            abort(422, 'Las fechas del periodo no son válidas.');
+        }
+        $dias = PrenominaDiasPago::calcular(
+            $periodo->fecha_inicio, $periodo->fecha_fin,
+            (string) ($laborales->periodicidad_pago_sat ?: $laborales->periodicidad_pago),
+            (string) $periodo->tipo_nomina
+        );
+        foreach (['sueldo_base' => 'sueldo_diario', 'sueldo_asimilado' => 'sueldo_asimilado'] as $column => $laboral) {
+            $expected = round((float) ($registro->$column ?? ((float) ($laborales->$laboral ?? 0) * $dias)), 2);
+            if (array_key_exists($column, $values) && round((float) $values[$column], 2) !== $expected) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    $column => ['El sueldo del periodo no puede modificarse desde prenómina. Vuelva a cargar los datos del empleado.'],
+                ]);
+            }
+            $values[$column] = $expected;
+        }
+        try {
+            $values = PrenominaCalculator::prepare($values, $registro->getAttributes(), $laborales->getAttributes());
+        } catch (\InvalidArgumentException | \JsonException $e) {
+            $message = $e instanceof \JsonException ? 'Revise los conceptos previamente guardados.' : $e->getMessage();
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'prenomina' => ["Empleado {$codigoEmpleado}: {$message}"],
+            ]);
+        }
+        $registro->fill($values);
+        $registro->edicion = now();
+        if (! $registro->save()) {
+            throw new \RuntimeException('No se pudo persistir la prenómina.');
+        }
+
+        return $registro;
+    }
+
+    public function guardarPrenomina(Request $request)
+    {
+        $validated = $request->validate([
+            'idEmpleado'         => 'required|integer|min:1',
+            'idPeriodo'          => 'required|integer|min:1',
+            'sueldoBase'         => 'required|numeric',
+            'sueldoAsimilado'    => 'nullable|numeric',
+            'horasExtras'        => 'nullable|numeric',
+            'horasExtrasTriples' => 'nullable|numeric|min:0',
+            'pagoHorasExtras'    => 'nullable|numeric',
+            'pagoHorasExtrasA'   => 'nullable|numeric',
+            'diasFestivos'       => 'nullable|numeric',
+            'pagoDiasFestivos'   => 'nullable|numeric',
+            'pagoDiasFestivosA'  => 'nullable|numeric',
+            'diasAusencias'      => 'nullable|numeric',
+            'aguinaldo'          => 'nullable|numeric',
+            'aguinaldoA'         => 'nullable|numeric',
+            'vacaciones'         => 'nullable|numeric',
+            'pagoVacaciones'     => 'nullable|numeric',
+            'pagoVacacionesA'    => 'nullable|numeric',
+            'primaVacacional'    => 'required|numeric',
+            'descuentoAusencia'  => 'nullable|numeric',
+            'descuentoAusenciaA' => 'nullable|numeric',
+            'prestamos'          => 'nullable|numeric',
+            'deduccionesExtras'  => 'nullable|json',
+            'prestacionesExtras' => 'nullable|json',
+            'totalPagar'         => 'required|numeric',
+            'totalPagarA'        => 'required|numeric',
+            'totalPagarT'        => 'required|numeric',
+        ]);
+
+        $employeeId = (int) $validated['idEmpleado'];
+        $periodoId = (int) $validated['idPeriodo'];
         $administrator = $this->administrator($request);
 
-        $periodo = PeriodoNomina::query()
-            ->where('id', (int) $validated['idPeriodo'])
-            ->where('id_portal', (int) $administrator->id_portal)
-            ->firstOrFail();
+        return DB::connection('portal_main')->transaction(function () use ($request, $validated, $employeeId, $periodoId, $administrator) {
+            $periodo = $this->lockPrenominaPeriod($periodoId, (int) $administrator->id_portal);
+            $empleado = $this->authorizeEmployee($request, $employeeId);
 
-        if (
-            $periodo->id_cliente !== null
-            && (int) $periodo->id_cliente !== (int) $empleado->id_cliente
-        ) {
-            throw new AuthorizationException(
-                'El periodo no corresponde al cliente del empleado.'
-            );
-        }
-        try {
-            // Buscar si ya existe un registro con ese empleado y periodo
-            $registro = PreNominaEmpleado::where('id_empleado', $validated['idEmpleado'])
-                ->where('id_periodo_nomina', $validated['idPeriodo'])
-                ->first();
-
-            // Si no existe, se crea uno nuevo
-            if (! $registro) {
-                $registro                    = new PreNominaEmpleado();
-                $registro->id_empleado       = $validated['idEmpleado'];
-                $registro->id_periodo_nomina = $validated['idPeriodo'];
+            if ($periodo->id_cliente !== null && (int) $periodo->id_cliente !== (int) $empleado->id_cliente) {
+                throw new AuthorizationException('El periodo no corresponde al cliente del empleado.');
+            }
+            if ($periodo->estatus !== 'pendiente') {
+                abort(409, 'El periodo no está pendiente y no permite modificar la prenómina.');
             }
 
-            // Actualizar campos (nuevo o existente)
-            $registro->sueldo_base           = $validated['sueldoBase'];
-            $registro->sueldo_Asimilado      = $validated['sueldoAsimilado'];
-            $registro->horas_extras          = $validated['horasExtras'];
-            $registro->pago_horas_extra      = $validated['pagoHorasExtras'];
-            $registro->pago_horas_extra_a    = $validated['pagoHorasExtrasA'];
-            $registro->dias_festivos         = $validated['diasFestivos'];
-            $registro->pago_dias_festivos    = $validated['pagoDiasFestivos'];
-            $registro->pago_dias_festivos_a  = $validated['pagoDiasFestivosA'];
-            $registro->dias_ausencia         = $validated['diasAusencias'];
-            $registro->descuento_ausencias   = $validated['descuentoAusencia'];
-            $registro->descuento_ausencias_a = $validated['descuentoAusenciaA'];
-            $registro->aguinaldo             = $validated['aguinaldo'];
-            $registro->aguinaldo_a           = $validated['aguinaldoA'];
-            $registro->dias_vacaciones       = $validated['vacaciones'];
-            $registro->pago_vacaciones       = $validated['pagoVacaciones'];
-            $registro->pago_vacaciones_a     = $validated['pagoVacacionesA'];
-            $registro->prima_vacacional      = $validated['primaVacacional'];
-            $registro->prestamos             = $validated['prestamos'];
-            $registro->deducciones_extra     = $validated['deduccionesExtras'];
-            $registro->prestaciones_extra    = $validated['prestacionesExtras'];
-            $registro->sueldo_total          = $validated['totalPagar'];  // O ajusta si usas otro campo
-            $registro->sueldo_total_a        = $validated['totalPagarA']; // O ajusta si usas otro campo
-            $registro->sueldo_total_t        = $validated['totalPagarT'];
-
-            $registro->save();
-
-            // Actualizar vacaciones si aplica
-            if (! empty($validated['vacaciones']) && $validated['vacaciones'] > 0) {
-                $laborales = LaboralesEmpleado::where('id_empleado', $validated['idEmpleado'])->first();
-                if ($laborales) {
-                    $nuevasVacaciones                  = max(0, $laborales->vacaciones_disponibles - $validated['vacaciones']);
-                    $laborales->vacaciones_disponibles = $nuevasVacaciones;
-                    $laborales->save();
-                } else {
-                    Log::warning("No se encontró registro laborales_empleado para el empleado {$validated['idEmpleado']}");
+            $campos = [
+                'sueldo_base' => 'sueldoBase',
+                'sueldo_asimilado' => 'sueldoAsimilado',
+                'horas_extras' => 'horasExtras',
+                'horas_extras_triples' => 'horasExtrasTriples',
+                'pago_horas_extra' => 'pagoHorasExtras',
+                'pago_horas_extra_a' => 'pagoHorasExtrasA',
+                'dias_festivos' => 'diasFestivos',
+                'pago_dias_festivos' => 'pagoDiasFestivos',
+                'pago_dias_festivos_a' => 'pagoDiasFestivosA',
+                'dias_ausencia' => 'diasAusencias',
+                'descuento_ausencias' => 'descuentoAusencia',
+                'descuento_ausencias_a' => 'descuentoAusenciaA',
+                'aguinaldo' => 'aguinaldo',
+                'aguinaldo_a' => 'aguinaldoA',
+                'dias_vacaciones' => 'vacaciones',
+                'pago_vacaciones' => 'pagoVacaciones',
+                'pago_vacaciones_a' => 'pagoVacacionesA',
+                'prima_vacacional' => 'primaVacacional',
+                'prestamos' => 'prestamos',
+                'deducciones_extra' => 'deduccionesExtras',
+                'prestaciones_extra' => 'prestacionesExtras',
+                'sueldo_total' => 'totalPagar',
+                'sueldo_total_a' => 'totalPagarA',
+                'sueldo_total_t' => 'totalPagarT',
+            ];
+            $values = [];
+            foreach ($campos as $column => $field) {
+                if (! array_key_exists($field, $validated)) {
+                    continue;
                 }
+                $value = $validated[$field];
+                if (in_array($column, ['deducciones_extra', 'prestaciones_extra'], true) && $value !== null) {
+                    $isList = str_starts_with(ltrim($value), '[');
+                    $value = json_decode($value, true, 512, JSON_THROW_ON_ERROR);
+                    if (! $isList || ! is_array($value) || ! array_is_list($value)) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            $field => ['Los conceptos deben ser una lista JSON.'],
+                        ]);
+                    }
+                }
+                $values[$column] = $value;
             }
+            $laborales = LaboralesEmpleado::query()->where('id_empleado', $employeeId)->firstOrFail();
+            $this->persistPrenomina($employeeId, $periodo, $values, $laborales, (string) $empleado->id_empleado);
 
-            return response()->json(['message' => 'Datos registrados o actualizados correctamente.'], 201);
-
-        } catch (\Exception $e) {
-            Log::error('Excepción al guardar o actualizar datos: ' . $e->getMessage());
-            return response()->json(['message' => 'Hubo un error al guardar los datos.'], 500);
-        }
+            return response()->json([
+                'message' => 'Datos registrados o actualizados correctamente.',
+            ], 201);
+        });
     }
 
     public function empleadosMasivoPrenomina(Request $request)
@@ -462,6 +501,7 @@ class LaboralesController extends Controller
             $idClientes
         );
 
+        $periodo = null;
         if ($idPeriodo !== null) {
             $periodo = PeriodoNomina::query()
                 ->where('id', $idPeriodo)
@@ -526,6 +566,7 @@ class LaboralesController extends Controller
             'l.horas_dia',
             'l.vacaciones_disponibles',
             'l.periodicidad_pago',
+            'l.periodicidad_pago_sat',
             'l.sueldo_diario',
             'l.sueldo_asimilado as sueldo_asimilado_diario',
             'l.pago_hora_extra  as tarifa_hora_extra',
@@ -535,7 +576,14 @@ class LaboralesController extends Controller
             'l.descuento_ausencia  as tarifa_desc_ausencia',
             'l.descuento_ausencia_a as tarifa_desc_ausencia_a',
             'l.dias_aguinaldo',
-            'l.prima_vacacional',
+            'p.id as prenomina_id',
+            'p.sueldo_base as sueldo_base_guardado',
+            'p.sueldo_asimilado as sueldo_asimilado_guardado',
+            'p.pago_vacaciones as pago_vacaciones_guardado',
+            'p.pago_vacaciones_a as pago_vacaciones_a_guardado',
+            'p.sueldo_total as sueldo_total_guardado',
+            'p.sueldo_total_a as sueldo_total_a_guardado',
+            'p.sueldo_total_t as sueldo_total_t_guardado',
 
             // Sueldo base / asimilado
             $cn->raw('COALESCE(
@@ -576,6 +624,10 @@ class LaboralesController extends Controller
 
             // Contadores / montos variables (prioriza periodo; si no hay, 0)
             $cn->raw('COALESCE(p.horas_extras,    0) AS horas_extras'),
+            'p.horas_extras_dobles',
+            'p.horas_extras_triples',
+            'p.pago_horas_extra_triple',
+            'p.pago_horas_extra_triple_a',
             $cn->raw('COALESCE(p.dias_festivos,   0) AS dias_festivos'),
             $cn->raw('COALESCE(p.dias_ausencia,   0) AS dias_ausencia'),
             $cn->raw('COALESCE(p.dias_vacaciones, 0) AS vacaciones'),
@@ -603,14 +655,71 @@ class LaboralesController extends Controller
             'c.nombre as nombre_cliente',
         ])->get();
 
+        // Una única regla de días de pago para lectura y persistencia.
+        // Las cantidades guardadas no se modifican al abrir periodos históricos.
+        if ($periodo && (! $periodo->fecha_inicio || ! $periodo->fecha_fin || $periodo->fecha_fin->lt($periodo->fecha_inicio))) {
+            abort(422, 'Las fechas del periodo no son válidas.');
+        }
+        $diasPorPeriodicidad = [];
         // Decodificar JSONs con seguridad
-        $rows = collect($rows)->map(function ($e) {
+        $rows = collect($rows)->map(function ($e) use ($periodo, &$diasPorPeriodicidad) {
+            if ($periodo) {
+                $clave = (string) ($e->periodicidad_pago_sat ?: $e->periodicidad_pago);
+                $dias = $diasPorPeriodicidad[$clave] ??= PrenominaDiasPago::calcular(
+                    $periodo->fecha_inicio, $periodo->fecha_fin, $clave, (string) $periodo->tipo_nomina
+                );
+                $e->dias_base_pago = $dias;
+                $e->sueldo_base = $e->sueldo_base_guardado ?? round((float) $e->sueldo_diario * $dias, 2);
+                $e->sueldo_asimilado = $e->sueldo_asimilado_guardado ?? round((float) $e->sueldo_asimilado_diario * $dias, 2);
+            }
             foreach (['prestaciones_extra', 'deducciones_extra', 'prestaciones_extra_a', 'deducciones_extra_a'] as $k) {
                 $v     = $e->$k ?? '[]';
                 $e->$k = is_string($v) ? (json_decode($v, true) ?: []): (is_array($v) ? $v : []);
             }
             return $e;
         })->values();
+
+        // Mantener el contrato de lista para los consumidores existentes.
+        if ($request->boolean('incluir_resumen')) {
+            $resumen = [
+                'sin_periodicidad' => 0,
+                'sin_periodicidad_y_sueldo' => 0,
+            ];
+
+            if ($periodicidad) {
+                // Un solo agregado, con el mismo alcance autorizado de portal y clientes.
+                $faltantes = $cn->table('empleados as e')
+                    ->leftJoin('laborales_empleado as l', 'l.id_empleado', '=', 'e.id')
+                    ->join('cliente as c', 'c.id', '=', 'e.id_cliente')
+                    ->where('e.status', 1)
+                    ->where('e.eliminado', 0)
+                    ->whereIn('e.id_cliente', $idClientes)
+                    ->where('e.id_portal', $idPortal)
+                    ->whereNotExists(function ($q) use ($periodicidad) {
+                        $q->selectRaw('1')
+                            ->from('laborales_empleado as lp')
+                            ->whereColumn('lp.id_empleado', 'e.id')
+                            ->where('lp.periodicidad_pago_sat', $periodicidad);
+                    })
+                    ->where(function ($q) {
+                        $q->whereNull('l.periodicidad_pago_sat')
+                            ->orWhereRaw("TRIM(l.periodicidad_pago_sat) = ''");
+                    })
+                    ->selectRaw('COUNT(DISTINCT e.id) AS sin_periodicidad')
+                    ->selectRaw('COUNT(DISTINCT CASE WHEN l.sueldo_diario IS NULL OR l.sueldo_diario <= 0 THEN e.id END) AS sin_periodicidad_y_sueldo')
+                    ->first();
+
+                $resumen = [
+                    'sin_periodicidad' => (int) $faltantes->sin_periodicidad,
+                    'sin_periodicidad_y_sueldo' => (int) $faltantes->sin_periodicidad_y_sueldo,
+                ];
+            }
+
+            return response()->json([
+                'empleados' => $rows,
+                'resumen' => $resumen,
+            ]);
+        }
 
         return response()->json($rows);
     }
@@ -802,47 +911,19 @@ class LaboralesController extends Controller
     public function guardarPrenominaMasiva(Request $request)
     {
         /* ===== Helpers ===== */
-        $num = function ($v) {
+        $num = static fn ($v) => (float) ($v ?? 0);
+        $jsonArr = function ($v, string $field) {
             if ($v === null || $v === '') {
-                return 0.0;
-            }
-
-            if (is_numeric($v)) {
-                return (float) $v;
-            }
-
-            if (is_string($v)) {
-                $v = str_replace(['$', ',', ' '], '', $v);
-                return is_numeric($v) ? (float) $v : 0.0;
-            }
-            if (is_bool($v)) {
-                return $v ? 1.0 : 0.0;
-            }
-
-            return (float) $v;
-        };
-        $int = function ($v) use ($num) {return (int) round($num($v));};
-        $jsonArr = function ($v) {
-            if ($v === null || $v === '' || $v === '{}' || $v === '[]') {
                 return [];
             }
-
-            if (is_array($v)) {
-                return $v;
+            $decoded = is_string($v) ? json_decode($v, true) : $v;
+            if (! is_array($decoded) || ! array_is_list($decoded) || (is_string($v) && ! str_starts_with(ltrim($v), '['))) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    $field => ['Los conceptos deben ser una lista JSON válida.'],
+                ]);
             }
-
-            if (is_string($v)) {
-                $d = json_decode($v, true);
-                return is_array($d) ? $d : [];
-            }
-            return [];
+            return $decoded;
         };
-
-        /* ===== Logs de entrada ===== */
-        Log::info('PrenominaMasiva: headers', $request->headers->all());
-        Log::info('PrenominaMasiva: query', $request->query());
-        Log::info('PrenominaMasiva: raw', ['raw' => $request->getContent()]);
-        Log::info('PrenominaMasiva: body', $request->all());
 
         /* ===== Validación ===== */
         $validator = Validator::make($request->all(), [
@@ -850,7 +931,7 @@ class LaboralesController extends Controller
             'datos'                   => 'required|array|min:1',
 
             // PK real de empleados (guardada en pre_nomina_empleados.id_empleado)
-            'datos.*.id'              => 'required|integer|exists:portal_main.empleados,id',
+            'datos.*.id'              => 'required|integer|min:1|distinct|exists:portal_main.empleados,id',
 
             // Totales mínimos
             'datos.*.sueldo_base'     => 'required|numeric|min:0',
@@ -858,13 +939,31 @@ class LaboralesController extends Controller
             'datos.*.sueldo_total_a'  => 'required|numeric|min:0',
             'datos.*.sueldo_total_t'  => 'required|numeric|min:0',
 
+            'datos.*.sueldo_asimilado' => 'nullable|numeric',
+            'datos.*.horas_extras' => 'nullable|numeric',
+            'datos.*.horas_extras_triples' => 'nullable|numeric|min:0',
+            'datos.*.pago_hora_extra' => 'nullable|numeric',
+            'datos.*.pago_hora_extra_a' => 'nullable|numeric',
+            'datos.*.dias_festivos' => 'nullable|numeric',
+            'datos.*.pago_dia_festivo' => 'nullable|numeric',
+            'datos.*.pago_dia_festivo_a' => 'nullable|numeric',
+            'datos.*.dias_ausencia' => 'nullable|numeric',
+            'datos.*.descuento_ausencias' => 'nullable|numeric',
+            'datos.*.descuento_ausencias_a' => 'nullable|numeric',
+            'datos.*.dias_vacaciones' => 'nullable|numeric',
+            'datos.*.prima_vacacional' => 'nullable|numeric',
+            'datos.*.pago_vacaciones' => 'nullable|numeric',
+            'datos.*.pago_vacaciones_a' => 'nullable|numeric',
+            'datos.*.aguinaldo' => 'nullable|numeric',
+            'datos.*.aguinaldo_a' => 'nullable|numeric',
+            'datos.*.prestamo' => 'nullable|numeric',
+
             // Alias opcionales
             'datos.*.codigo_empleado' => 'nullable|string',
             'datos.*.id_empleado'     => 'nullable|string',
         ]);
 
         if ($validator->fails()) {
-            Log::error('Validación fallida en prenómina masiva:', $validator->errors()->toArray());
             return response()->json([
                 'success' => false,
                 'message' => 'Datos inválidos',
@@ -877,108 +976,88 @@ class LaboralesController extends Controller
         $administrator   = $this->administrator($request);
         $idPortal        = (int) $administrator->id_portal;
 
-        $periodo = PeriodoNomina::query()
-            ->where('id', $idPeriodoNomina)
-            ->where('id_portal', $idPortal)
-            ->firstOrFail();
-
-        $employeeIds = collect($datos)
-            ->pluck('id')
-            ->map(fn($id) => (int) $id)
-            ->filter(fn($id) => $id > 0)
-            ->unique()
-            ->values();
-
-        $employees = Empleado::query()
-            ->whereIn('id', $employeeIds->all())
-            ->where('id_portal', $idPortal)
-            ->get(['id', 'id_cliente']);
-
-        if ($employees->count() !== $employeeIds->count()) {
-            throw new AuthorizationException(
-                'Uno o más empleados no pertenecen al portal autenticado.'
-            );
-        }
-
-        $this->clientScope->authorizeRequestedClients(
-            $administrator,
-            $employees
-                ->pluck('id_cliente')
+        return DB::connection('portal_main')->transaction(function () use ($datos, $idPeriodoNomina, $administrator, $idPortal, $num, $jsonArr) {
+            $periodo = $this->lockPrenominaPeriod($idPeriodoNomina, $idPortal);
+            $employeeIds = collect($datos)
+                ->pluck('id')
                 ->map(fn($id) => (int) $id)
+                ->filter(fn($id) => $id > 0)
                 ->unique()
-                ->values()
-                ->all()
-        );
+                ->values();
 
-        if (
-            $periodo->id_cliente !== null
-            && $employees->contains(
-                fn($employee) =>
-                (int) $employee->id_cliente !==
-                (int) $periodo->id_cliente
-            )
-        ) {
-            throw new AuthorizationException(
-                'Uno o más empleados no corresponden al cliente del periodo.'
+            $employees = Empleado::query()
+                ->whereIn('id', $employeeIds->all())
+                ->where('id_portal', $idPortal)
+                ->get(['id', 'id_cliente', 'id_empleado']);
+
+            if ($employees->count() !== $employeeIds->count()) {
+                throw new AuthorizationException(
+                    'Uno o más empleados no pertenecen al portal autenticado.'
+                );
+            }
+
+            $this->clientScope->authorizeRequestedClients(
+                $administrator,
+                $employees
+                    ->pluck('id_cliente')
+                    ->map(fn($id) => (int) $id)
+                    ->unique()
+                    ->values()
+                    ->all()
             );
-        }
-        Log::info('PrenominaMasiva: datos_count', ['count' => is_array($datos) ? count($datos) : 0]);
-        if (is_array($datos) && count($datos) > 0) {
-            Log::info('PrenominaMasiva: datos[0]_keys', ['keys' => array_keys($datos[0])]);
-            Log::info('PrenominaMasiva: datos[0]_sample', $datos[0]);
-        }
 
-        $procesados   = [];
-        $errores      = [];
-        $creados      = 0;
-        $actualizados = 0;
+            if (
+                $periodo->id_cliente !== null
+                && $employees->contains(
+                    fn($employee) =>
+                    (int) $employee->id_cliente !==
+                    (int) $periodo->id_cliente
+                )
+            ) {
+                throw new AuthorizationException(
+                    'Uno o más empleados no corresponden al cliente del periodo.'
+                );
+            }
+            if ($periodo->estatus !== 'pendiente') {
+                abort(409, 'El periodo no está pendiente y no permite modificar la prenómina.');
+            }
 
-        DB::connection('portal_main')->beginTransaction();
-        // Solo depurar PRIMERA FILA
-        $soloPrimera = true;
+            // Una consulta para las referencias salariales de todo el lote.
+            $laborales = LaboralesEmpleado::query()
+                ->whereIn('id_empleado', $employeeIds->all())
+                ->get(['id_empleado', 'sueldo_diario', 'sueldo_asimilado', 'periodicidad_pago', 'periodicidad_pago_sat',
+                    'pago_hora_extra', 'pago_hora_extra_a', 'pago_dia_festivo', 'pago_dia_festivo_a',
+                    'descuento_ausencia', 'descuento_ausencia_a', 'prima_vacacional']);
+            if ($laborales->count() !== $employeeIds->count() || $laborales->pluck('id_empleado')->unique()->count() !== $employeeIds->count()) {
+                abort(422, 'Uno o más empleados no tienen una referencia laboral única.');
+            }
+            $laborales = $laborales->keyBy('id_empleado');
+            $employees = $employees->keyBy('id');
+            $procesados = [];
+            $creados = 0;
+            $actualizados = 0;
 
-        try {
             foreach ($datos as $index => $item) {
-                Log::info("Fila {$index} (raw)", $item);
-
-                // PK real del empleado
-                $empleadoIdPk = (int) ($item['id'] ?? 0);
-
-                // Regla: procesamos si PK válida y sueldo_base > 0
-                $sueldoBase = $num($item['sueldo_base'] ?? 0);
-                if ($empleadoIdPk <= 0 || $sueldoBase <= 0) {
-                    Log::warning("Fila {$index} saltada (empleadoIdPk o sueldo_base inválidos)", [
-                        'id' => $empleadoIdPk, 'sueldo_base' => $sueldoBase,
-                    ]);
-                    if ($soloPrimera) {
-                        break;
-                    }
-                    // en modo depuración, terminamos
-                    continue;
-                }
-
-                $codigoEmpleado = $item['codigo_empleado'] ?? ($item['id_empleado'] ?? null);
+                $empleadoIdPk = (int) $item['id'];
+                $codigoEmpleado = (string) $employees->get($empleadoIdPk)->id_empleado;
 
                 $datosEmpleado = [
-                    'id_empleado'           => $empleadoIdPk,
-                    'id_periodo_nomina'     => $idPeriodoNomina,
-
                     'sueldo_base'           => $num($item['sueldo_base'] ?? 0),
                     'sueldo_asimilado'      => $num($item['sueldo_asimilado'] ?? 0),
 
-                    'horas_extras'          => $int($item['horas_extras'] ?? 0),
+                    'horas_extras'          => $num($item['horas_extras'] ?? 0),
                     'pago_horas_extra'      => $num($item['pago_hora_extra'] ?? 0),
                     'pago_horas_extra_a'    => $num($item['pago_hora_extra_a'] ?? 0),
 
-                    'dias_festivos'         => $int($item['dias_festivos'] ?? 0),
+                    'dias_festivos'         => $num($item['dias_festivos'] ?? 0),
                     'pago_dias_festivos'    => $num($item['pago_dia_festivo'] ?? 0),
-                    'pago_dias_festivos_a'  => $int($item['pago_dia_festivo_a'] ?? 0), // DECIMAL(10,0)
+                    'pago_dias_festivos_a'  => $num($item['pago_dia_festivo_a'] ?? 0),
 
-                    'dias_ausencia'         => $int($item['dias_ausencia'] ?? 0),
+                    'dias_ausencia'         => $num($item['dias_ausencia'] ?? 0),
                     'descuento_ausencias'   => $num($item['descuento_ausencias'] ?? 0),
                     'descuento_ausencias_a' => $num($item['descuento_ausencias_a'] ?? 0),
 
-                    'dias_vacaciones'       => $int($item['dias_vacaciones'] ?? 0),
+                    'dias_vacaciones'       => $num($item['dias_vacaciones'] ?? 0),
                     'prima_vacacional'      => $num($item['prima_vacacional'] ?? 0),
                     'pago_vacaciones'       => $num($item['pago_vacaciones'] ?? 0),
                     'pago_vacaciones_a'     => $num($item['pago_vacaciones_a'] ?? 0),
@@ -990,160 +1069,47 @@ class LaboralesController extends Controller
                     'prestamos'             => $num($item['prestamo'] ?? 0),
 
                     // JSON (el modelo los castea a array)
-                    'prestaciones_extra'    => $jsonArr($item['prestaciones_extra'] ?? []),
-                    'deducciones_extra'     => $jsonArr($item['deducciones_extra'] ?? []),
-                    'prestaciones_extra_a'  => $jsonArr($item['prestaciones_extra_a'] ?? []),
-                    'deducciones_extra_a'   => $jsonArr($item['deducciones_extra_a'] ?? []),
+                    'prestaciones_extra'    => $jsonArr($item['prestaciones_extra'] ?? [], "datos.{$index}.prestaciones_extra"),
+                    'deducciones_extra'     => $jsonArr($item['deducciones_extra'] ?? [], "datos.{$index}.deducciones_extra"),
+                    'prestaciones_extra_a'  => $jsonArr($item['prestaciones_extra_a'] ?? [], "datos.{$index}.prestaciones_extra_a"),
+                    'deducciones_extra_a'   => $jsonArr($item['deducciones_extra_a'] ?? [], "datos.{$index}.deducciones_extra_a"),
 
                     'sueldo_total'          => $num($item['sueldo_total'] ?? 0),
                     'sueldo_total_a'        => $num($item['sueldo_total_a'] ?? 0),
                     'sueldo_total_t'        => $num($item['sueldo_total_t'] ?? (
                         $num($item['sueldo_total'] ?? 0) + $num($item['sueldo_total_a'] ?? 0)
                     )),
-
-                    'creacion'              => now(),
-                    'edicion'               => now(),
                 ];
 
-                Log::info("Fila {$index} (mapeado)", $datosEmpleado);
-
-                try {
-                    // --- Guardado robusto ---
-                    $valores = $datosEmpleado;
-                    unset($valores['id_empleado'], $valores['id_periodo_nomina']);
-
-                    $registro = PreNominaEmpleado::updateOrCreate(
-                        [
-                            'id_empleado'       => $empleadoIdPk,
-                            'id_periodo_nomina' => $idPeriodoNomina,
-                        ],
-                        $valores
-                    );
-
-                    // Verificar lo que quedó en BD
-                    $confirm = $registro->fresh(['id', 'dias_vacaciones', 'prestamos', 'pago_vacaciones', 'pago_vacaciones_a']);
-                    Log::info("Post-save (fresh)", [
-                        'id'                => $confirm->id,
-                        'dias_vacaciones'   => $confirm->dias_vacaciones,
-                        'prestamos'         => $confirm->prestamos,
-                        'pago_vacaciones'   => $confirm->pago_vacaciones,
-                        'pago_vacaciones_a' => $confirm->pago_vacaciones_a,
-                    ]);
-
-                    // Si por alguna razón vienen nulos/0, probamos un forceFill (descarta problemas de $fillable)
-                    if ((int) $confirm->dias_vacaciones !== (int) $datosEmpleado['dias_vacaciones']
-                        || (string) $confirm->prestamos !== number_format($datosEmpleado['prestamos'], 2, '.', '')
-                    ) {
-                        Log::warning('Valores no coinciden tras updateOrCreate. Intentando forceFill().', [
-                            'esperado_dias_vac'  => $datosEmpleado['dias_vacaciones'],
-                            'esperado_prestamos' => $datosEmpleado['prestamos'],
-                            'actual_dias_vac'    => $confirm->dias_vacaciones,
-                            'actual_prestamos'   => $confirm->prestamos,
-                        ]);
-
-                        $registro->forceFill($valores);
-                        $registro->save();
-
-                        $confirm2 = $registro->fresh(['id', 'dias_vacaciones', 'prestamos']);
-                        Log::info('Post-save (forceFill) ->', [
-                            'id'              => $confirm2->id,
-                            'dias_vacaciones' => $confirm2->dias_vacaciones,
-                            'prestamos'       => $confirm2->prestamos,
-                        ]);
-                    }
-
-                    // (Opcional) Ajuste de vacaciones disponibles
-                    if ($datosEmpleado['dias_vacaciones'] > 0) {
-                        $laborales = LaboralesEmpleado::where('id_empleado', $empleadoIdPk)->first();
-                        if ($laborales) {
-                            $antes     = (int) $laborales->vacaciones_disponibles;
-                            $nuevoDisp = max(0, $antes - (int) $datosEmpleado['dias_vacaciones']);
-                            $laborales->update(['vacaciones_disponibles' => $nuevoDisp]);
-
-                            $procesados[] = [
-                                'empleado_pk'             => $empleadoIdPk,
-                                'codigo_empleado'         => $codigoEmpleado,
-                                'accion'                  => $registro->wasRecentlyCreated ? 'creado' : 'actualizado',
-                                'id_registro'             => $registro->id,
-                                'vacaciones_actualizadas' => [
-                                    'anterior'        => $antes,
-                                    'nueva'           => $nuevoDisp,
-                                    'dias_utilizados' => (int) $datosEmpleado['dias_vacaciones'],
-                                ],
-                            ];
-                        } else {
-                            $procesados[] = [
-                                'empleado_pk'     => $empleadoIdPk,
-                                'codigo_empleado' => $codigoEmpleado,
-                                'accion'          => $registro->wasRecentlyCreated ? 'creado' : 'actualizado',
-                                'id_registro'     => $registro->id,
-                                'nota'            => 'Sin laborales_empleado; no se ajustaron vacaciones disponibles',
-                            ];
-                            Log::warning("No se encontró laborales_empleado para empleado PK {$empleadoIdPk}");
-                        }
-                    } else {
-                        $procesados[] = [
-                            'empleado_pk'     => $empleadoIdPk,
-                            'codigo_empleado' => $codigoEmpleado,
-                            'accion'          => $registro->wasRecentlyCreated ? 'creado' : 'actualizado',
-                            'id_registro'     => $registro->id,
-                        ];
-                    }
-
-                    // 🔎 Solo primera fila para depurar
-                    if ($soloPrimera) {
-                        DB::connection('portal_main')->commit();
-                        return response()->json([
-                            'success' => true,
-                            'message' => 'Prenómina (fila de depuración) guardada',
-                            'data'    => [
-                                'creados'         => $registro->wasRecentlyCreated ? 1 : 0,
-                                'actualizados'    => $registro->wasRecentlyCreated ? 0 : 1,
-                                'procesados'      => $procesados,
-                                'errores_detalle' => $errores,
-                            ],
-                        ], 200);
-                    }
-
-                } catch (\Exception $e) {
-                    Log::error("Error procesando empleado PK {$empleadoIdPk}: {$e->getMessage()}", [
-                        'datos' => $datosEmpleado,
-                        'error' => $e->getMessage(),
-                    ]);
-
-                    $errores[] = [
-                        'empleado_pk'     => $empleadoIdPk,
-                        'codigo_empleado' => $codigoEmpleado,
-                        'error'           => $e->getMessage(),
-                    ];
+                if (array_key_exists('horas_extras_triples', $item)) {
+                    $datosEmpleado['horas_extras_triples'] = $item['horas_extras_triples'];
                 }
-            } // foreach
-
-            DB::connection('portal_main')->commit();
+                $registro = $this->persistPrenomina($empleadoIdPk, $periodo, $datosEmpleado, $laborales->get($empleadoIdPk), $codigoEmpleado);
+                if ($registro->wasRecentlyCreated) {
+                    $creados++;
+                } else {
+                    $actualizados++;
+                }
+                $procesados[] = [
+                    'empleado_pk' => $empleadoIdPk,
+                    'codigo_empleado' => $codigoEmpleado,
+                    'accion' => $registro->wasRecentlyCreated ? 'creado' : 'actualizado',
+                    'id_registro' => $registro->id,
+                ];
+            }
 
             return response()->json([
                 'success' => true,
                 'message' => 'Prenómina procesada exitosamente',
-                'data'    => [
-                    'creados'         => $creados,
-                    'actualizados'    => $actualizados,
-                    'errores'         => count($errores),
-                    'procesados'      => $procesados,
-                    'errores_detalle' => $errores,
+                'data' => [
+                    'creados' => $creados,
+                    'actualizados' => $actualizados,
+                    'errores' => 0,
+                    'procesados' => $procesados,
+                    'errores_detalle' => [],
                 ],
             ], 200);
-
-        } catch (\Exception $e) {
-            DB::connection('portal_main')->rollBack();
-            Log::error('Error en prenómina masiva:', [
-                'error' => $e->getMessage(),
-                'trace' => $e->getTraceAsString(),
-            ]);
-            return response()->json([
-                'success' => false,
-                'message' => 'Error al procesar prenómina masiva: ' . $e->getMessage(),
-            ], 500);
-        }
+        });
     }
 
 }

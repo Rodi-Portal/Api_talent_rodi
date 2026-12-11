@@ -26,6 +26,10 @@ class PreNominaEmpleado extends Model
         'sueldo_asimilado',
 
         'horas_extras',
+        'horas_extras_dobles',
+        'horas_extras_triples',
+        'pago_horas_extra_triple',
+        'pago_horas_extra_triple_a',
         'pago_horas_extra',
         'pago_horas_extra_a',
 
@@ -67,11 +71,15 @@ class PreNominaEmpleado extends Model
     'sueldo_base'        => 'decimal:2',
     'sueldo_asimilado'   => 'decimal:2',
 
-    // Cantidades enteras
-    'horas_extras'       => 'integer',
-    'dias_festivos'      => 'integer',
-    'dias_ausencia'      => 'integer',
-    'dias_vacaciones'    => 'integer',
+    // Cantidades de tiempo (6 decimales)
+    'horas_extras'       => 'decimal:6',
+    'horas_extras_dobles' => 'decimal:6',
+    'horas_extras_triples' => 'decimal:6',
+    'pago_horas_extra_triple' => 'decimal:2',
+    'pago_horas_extra_triple_a' => 'decimal:2',
+    'dias_festivos'      => 'decimal:6',
+    'dias_ausencia'      => 'decimal:6',
+    'dias_vacaciones'    => 'decimal:6',
 
     // Pagos y descuentos (2 decimales)
     'pago_horas_extra'    => 'decimal:2',
@@ -86,8 +94,8 @@ class PreNominaEmpleado extends Model
     'prestamos'           => 'decimal:2',
     'prima_vacacional'    => 'decimal:2',
 
-    // En tu DB esta es DECIMAL(10,0)
-    'pago_dias_festivos_a'=> 'decimal:0',
+    // Importe monetario (2 decimales)
+    'pago_dias_festivos_a'=> 'decimal:2',
 
     // JSON
     'prestaciones_extra'   => 'array',
