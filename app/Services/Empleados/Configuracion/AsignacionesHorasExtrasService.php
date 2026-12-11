@@ -23,12 +23,13 @@ class AsignacionesHorasExtrasService
             ->where('id_portal', $ctx['portal'])->where('id_cliente', $ctx['client']);
     }
 
-    private function politicaEnFecha(array $ctx, string $code, string $day)
+    private function politicaEnFecha(array $ctx, string $code, string $day, bool $bloquear = false)
     {
-        return DB::connection('portal_main')->table('politicas_horas_extras')
+        $query = DB::connection('portal_main')->table('politicas_horas_extras')
             ->where('id_portal', $ctx['portal'])->where('id_cliente', $ctx['client'])
             ->where('codigo', $code)->where('vigente_desde', '<=', $day)
-            ->orderByDesc('vigente_desde')->first();
+            ->orderByDesc('vigente_desde');
+        return ($bloquear ? $query->sharedLock() : $query)->first();
     }
 
     private function compatible($policy): bool
@@ -156,12 +157,25 @@ class AsignacionesHorasExtrasService
         if ($id && !$this->employees($ctx)->where('id', $id)->exists()) {
             throw ValidationException::withMessages(['id_empleado'=>'Empleado no disponible en esta sucursal.']);
         }
-        $day = $data['fecha'];
-        $default = $this->rows($ctx)->where('id_empleado', 0)->where('vigente_desde','<=',$day)->orderByDesc('vigente_desde')->first();
-        $employee = $id ? $this->rows($ctx)->where('id_empleado',$id)->where('vigente_desde','<=',$day)->orderByDesc('vigente_desde')->first() : null;
+        return $this->resolverEnFecha($ctx['portal'], $ctx['client'], $id, $data['fecha']);
+    }
+
+    /** Uso interno: el llamador debe haber validado el alcance del empleado.
+     *  Con bloqueo, debe ejecutarse dentro de una transaccion portal_main.
+     */
+    public function resolverEnFecha(int $portal, int $client, int $id, string $day, bool $bloquear = false): array
+    {
+        $ctx = ['portal' => $portal, 'client' => $client];
+        $assignment = function (int $employeeId) use ($ctx, $day, $bloquear) {
+            $query = $this->rows($ctx)->where('id_empleado', $employeeId)
+                ->where('vigente_desde', '<=', $day)->orderByDesc('vigente_desde');
+            return ($bloquear ? $query->sharedLock() : $query)->first();
+        };
+        $default = $assignment(0);
+        $employee = $id ? $assignment($id) : null;
         $selected = ($employee->codigo_politica ?? null) !== null ? $employee : $default;
         $code = $selected->codigo_politica ?? null;
-        $policy = $code !== null ? $this->politicaEnFecha($ctx, $code, $day) : null;
+        $policy = $code !== null ? $this->politicaEnFecha($ctx, $code, $day, $bloquear) : null;
         $conflict = $code !== null && !$this->compatible($policy);
         // No heredar silenciosamente otra politica ni exponer una regla automatica como aplicable.
         if ($conflict) $policy = null;

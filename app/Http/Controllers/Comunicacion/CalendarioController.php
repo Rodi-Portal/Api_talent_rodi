@@ -8,6 +8,7 @@ use App\Models\ClienteTalent;
 use App\Models\Empleado;
 use App\Models\EventosOption;
 use App\Services\Asistencia\AsistenciaServicio;
+use App\Services\Asistencia\HorasExtrasInternaService;
 use App\Services\Auditoria\AuditoriaService;
 use App\Services\Auth\AdminClientScopeService;
 use App\Services\Documents\EmployeeDocumentPathService;
@@ -25,6 +26,7 @@ class CalendarioController extends Controller
 {
     private const DOCUMENT_CATEGORY = '_incidencias';
     private const VACATION_TYPE_ID  = 1;
+    private const OVERTIME_TYPE_ID = 9;
     public function __construct(
         private AdminClientScopeService $clientScope,
         private EmployeeDocumentPathService $documentPaths,
@@ -122,17 +124,23 @@ class CalendarioController extends Controller
             ->where('eliminado', 0)
             ->whereIn('id_empleado', $employeeIds);
 
-        // --- Filtro por rango (usa tu índice idx_eliminado_rango e idx_emp_rango) ---
-        if ($start && $end) {
-            // Intersección: inicio < end_exclusivo  AND  fin > start_inclusivo
-            $query->where('inicio', '<', $end)
-                ->where('fin', '>', $start);
+        // El modal diario envia fecha, mientras FullCalendar envia un rango exclusivo al final.
+        $day = $request->validate(['fecha' => ['nullable', 'date_format:Y-m-d']])['fecha'] ?? null;
+        if ($day) {
+            $query->where('inicio', '<=', $day)->where('fin', '>=', $day);
+        } elseif ($start && $end) {
+            $query->where('inicio', '<', $end)->where('fin', '>=', substr($start, 0, 10));
         }
 
         // Ordena para aprovechar índice compuesto
         $eventos = $query->orderBy('id_empleado')->orderBy('inicio')->limit(2000)->get();
 
-        $result = $eventos->map(function ($evento) {
+        $extraIds = $eventos->filter(fn ($e) => (int) $e->id_tipo === self::OVERTIME_TYPE_ID
+            && (int) $e->id_portal === (int) $administrator->id_portal
+            && (int) $e->id_cliente === (int) $e->empleado?->id_cliente)->pluck('id');
+        $extraDetails = $extraIds->isEmpty() ? collect() : DB::connection('portal_main')
+            ->table('checador_evento_detalles')->whereIn('id_evento', $extraIds)->get()->groupBy('id_evento');
+        $result = $eventos->map(function ($evento) use ($extraDetails) {
             $empleado       = $evento->empleado;
             $nombreCompleto = $empleado
                 ? trim(($empleado->nombre ?? '') . ' ' . ($empleado->paterno ?? '') . ' ' . ($empleado->materno ?? ''))
@@ -140,6 +148,9 @@ class CalendarioController extends Controller
 
             return [
                 'id'                   => $evento->id,
+                'id_tipo'              => (int) $evento->id_tipo,
+                'horas_extra'          => $extraDetails->get($evento->id)?->count() === 1
+                    ? HorasExtrasInternaService::resumen($evento, $extraDetails->get($evento->id)->first()) : null,
                 'title'                => $evento->tipo->name ?? 'Evento',
                 'tipo_evento'          => $evento->tipo->name ?? 'evento',
                 'start'                => $evento->inicio, // FECHA INICIO (inclusiva)
@@ -204,6 +215,10 @@ class CalendarioController extends Controller
             'inicio'               => ['nullable', 'date'],
             'fin'                  => ['nullable', 'date'],
             'descripcion'          => ['nullable', 'string', 'max:5000'],
+            'hora_inicio'          => ['nullable', 'date_format:H:i'],
+            'hora_fin'             => ['nullable', 'date_format:H:i'],
+            'autorizacion_confirmada' => ['nullable', 'boolean'],
+            'revision'             => ['nullable', 'string', 'size:64'],
             'tipo_incapacidad_sat' => [
                 'nullable',
                 'string',
@@ -257,6 +272,17 @@ class CalendarioController extends Controller
                 'id_tipo' =>
                 'El tipo de evento no pertenece al portal autenticado.',
             ]);
+        }
+
+        if ((int) $evento->id_tipo === self::OVERTIME_TYPE_ID) {
+            if ($targetTypeId !== self::OVERTIME_TYPE_ID || $targetEmployeeId !== (int) $evento->id_empleado
+                || $request->hasFile('archivo')) {
+                throw ValidationException::withMessages(['evento' => 'No se permite cambiar el colaborador, tipo o archivo de una autorizacion de horas extras.']);
+            }
+            return $this->operarHorasExtras($request, $administrator, $evento, $originalEmployee, $data, false);
+        }
+        if ($targetTypeId === self::OVERTIME_TYPE_ID) {
+            throw ValidationException::withMessages(['evento' => 'Registra una nueva autorizacion de horas extras.']);
         }
 
         $previousData = [
@@ -503,7 +529,14 @@ class CalendarioController extends Controller
 
         $data = $request->validate([
             'regresar_vacaciones' => ['nullable', 'boolean'],
+            'cancelacion_confirmada' => ['nullable', 'boolean'],
+            'revision' => ['nullable', 'string', 'size:64'],
         ]);
+        $candidate = CalendarioEvento::query()->where('id', (int) $id)->where('eliminado', 0)->firstOrFail();
+        if ((int) $candidate->id_tipo === self::OVERTIME_TYPE_ID) {
+            $employee = $this->authorizeEvent($administrator, $candidate);
+            return $this->operarHorasExtras($request, $administrator, $candidate, $employee, $data, true);
+        }
 
         $connection     = 'portal_main';
         $vacationTypeId = self::VACATION_TYPE_ID;
@@ -531,6 +564,10 @@ class CalendarioController extends Controller
                 $administrator,
                 $evento
             );
+
+            if ((int) $evento->id_tipo === self::OVERTIME_TYPE_ID) {
+                throw ValidationException::withMessages(['evento' => 'Las autorizaciones de horas extras requieren su operacion especifica de cancelacion.']);
+            }
 
             $previousData = [
                 'id_usuario'  => $evento->id_usuario,
@@ -675,6 +712,34 @@ class CalendarioController extends Controller
         ]);
     }
 
+    private function operarHorasExtras(Request $request, AdministradorAuth $administrator, CalendarioEvento $event, Empleado $employee, array $data, bool $cancelar)
+    {
+        // No usar el alcance de otro cliente ni permitir trasladar una autorizacion historica.
+        if ((int) $event->id_portal !== (int) $administrator->id_portal
+            || (int) $event->id_cliente !== (int) $employee->id_cliente) {
+            throw new AuthorizationException('La autorizacion no pertenece a la sucursal del colaborador.');
+        }
+        $this->clientScope->authorizeRequestedClients($administrator, [(int) $employee->id_cliente]);
+        $changes = app(HorasExtrasInternaService::class)->operar(
+            (int) $administrator->id_portal, (int) $employee->id_cliente, (int) $employee->id,
+            (int) $event->id, (int) $administrator->id,
+            array_merge($data, ['start' => $data['inicio'] ?? null, 'end' => $data['fin'] ?? null]), $cancelar
+        );
+        $this->auditoria->registrar([
+            'id_portal' => (int) $administrator->id_portal,
+            'id_cliente' => (int) $employee->id_cliente,
+            'actor_tipo' => 'administrador', 'actor_id' => (int) $administrator->id,
+            'actor_nombre' => $this->administratorName($administrator),
+            'modulo' => 'comunicacion_interna', 'entidad_tipo' => 'calendario_evento',
+            'entidad_id' => (int) $event->id,
+            'accion' => $cancelar ? 'horas_extras_canceladas' : 'horas_extras_actualizadas',
+            'resultado' => 'exitoso', 'descripcion' => $cancelar ? 'Se cancelo la autorizacion.' : 'Se actualizo la autorizacion.',
+            'datos_anteriores' => $changes['antes'], 'datos_nuevos' => $changes['despues'],
+        ], $request);
+        return response()->json(['ok' => true, 'evento_id' => (int) $event->id,
+            'message' => $cancelar ? 'Autorizacion cancelada.' : 'Autorizacion actualizada.']);
+    }
+
     public function setEventos(Request $request)
     {
         $administrator = $this->administrator($request);
@@ -688,6 +753,9 @@ class CalendarioController extends Controller
             'eventos.*.start'                => ['required', 'date'],
             'eventos.*.end'                  => ['required', 'date'],
             'eventos.*.descripcion'          => ['nullable', 'string', 'max:5000'],
+            'eventos.*.hora_inicio'           => ['nullable', 'date_format:H:i'],
+            'eventos.*.hora_fin'              => ['nullable', 'date_format:H:i'],
+            'eventos.*.autorizacion_confirmada' => ['nullable', 'boolean'],
             'eventos.*.tipo_incapacidad_sat' => [
                 'nullable',
                 'string',
@@ -719,6 +787,7 @@ class CalendarioController extends Controller
         $combosVistos      = [];
         $writtenFiles      = [];
         $eventFileMetadata = [];
+        $eventOvertimeMetadata = [];
         DB::connection('portal_main')->beginTransaction();
 
         try {
@@ -774,6 +843,12 @@ class CalendarioController extends Controller
                         "eventos.{$i}.tipoId" =>
                         'El tipo de evento no pertenece al portal autenticado.',
                     ]);
+                }
+                $autorizacionExtra = null;
+                if ((int) $tipoId === self::OVERTIME_TYPE_ID) {
+                    $autorizacionExtra = app(HorasExtrasInternaService::class)->preparar(
+                        $id_portal, (int) $employee->id_cliente, $idEmpleado, $evento, $i
+                    );
                 }
                 // 2. Archivo validado; se escribirá solo si el evento
                 // realmente supera las comprobaciones de duplicidad.
@@ -938,9 +1013,12 @@ class CalendarioController extends Controller
                 }
 
                 // =====================================================
-                // EVENTOS NORMALES: guardar como hoy
+                // EVENTOS NORMALES y autorizaciones explicitas de horas extras
                 // =====================================================
                 $comboKey = $idEmpleado . '|' . $tipoId . '|' . $inicio . '|' . $fin;
+                if ($autorizacionExtra !== null) {
+                    $comboKey .= '|' . $autorizacionExtra['hora_inicio'] . '|' . $autorizacionExtra['hora_fin'];
+                }
 
                 if (in_array($comboKey, $combosVistos, true)) {
                     $eventosDuplicados[] = [
@@ -959,7 +1037,7 @@ class CalendarioController extends Controller
                 $fechaFin    = new \DateTime($fin);
                 $dias        = $fechaInicio->diff($fechaFin)->days + 1;
 
-                $existe = CalendarioEvento::where('id_empleado', $idEmpleado)
+                $existe = $autorizacionExtra === null && CalendarioEvento::where('id_empleado', $idEmpleado)
                     ->where('id_tipo', $tipoId)
                     ->where('inicio', $inicio)
                     ->where('fin', $fin)
@@ -994,7 +1072,7 @@ class CalendarioController extends Controller
                         $archivoMetadata['absolute_path'];
                 }
 
-                $eventoGuardado = CalendarioEvento::create([
+                $eventoGuardado = new CalendarioEvento([
                     'id_usuario'           => $id_usuario,
                     'id_empleado'          => $idEmpleado,
                     'id_portal'            => $id_portal,
@@ -1008,6 +1086,22 @@ class CalendarioController extends Controller
                     'eliminado'            => 0,
                     'tipo_incapacidad_sat' => $tipoIncapSat,
                 ]);
+
+                if ($autorizacionExtra !== null) {
+                    $eventoGuardado->estado = 2;
+                    $eventoGuardado->estado_aprobacion = 'aprobado';
+                    $eventoGuardado->origen_evento = 'manual';
+                    $eventoGuardado->requiere_aprobacion = 0;
+                }
+                $eventoGuardado->save();
+                if ($autorizacionExtra !== null) {
+                    app(HorasExtrasInternaService::class)->guardarDetalle(
+                        (int) $eventoGuardado->id, $id_usuario, $autorizacionExtra
+                    );
+                    $eventOvertimeMetadata[(int) $eventoGuardado->id] = $autorizacionExtra + [
+                        'estado_aprobacion' => 'aprobado', 'aprobado_por_id' => $id_usuario,
+                    ];
+                }
 
                 $eventosGuardados[]                           = $eventoGuardado;
                 $eventFileMetadata[(int) $eventoGuardado->id] =
@@ -1048,11 +1142,12 @@ class CalendarioController extends Controller
                 'trace'   => $e->getTraceAsString(),
             ]);
 
+            if ($e instanceof ValidationException || $e instanceof AuthorizationException) {
+                throw $e;
+            }
             return response()->json([
                 'ok'      => false,
-                'message' => $e->getMessage(),
-                'line'    => $e->getLine(),
-                'file'    => $e->getFile(),
+                'message' => 'No fue posible guardar los eventos.',
             ], 500);
         }
         foreach ($eventosGuardados as $createdEvent) {
@@ -1090,6 +1185,7 @@ class CalendarioController extends Controller
                     'descripcion' =>
                     $createdEvent->descripcion,
                     'archivo'     => $createdEvent->archivo,
+                    'horas_extra_autorizadas' => $eventOvertimeMetadata[(int) $createdEvent->id] ?? null,
                 ],
                 'metadatos'    => $metadata
                     ? [
