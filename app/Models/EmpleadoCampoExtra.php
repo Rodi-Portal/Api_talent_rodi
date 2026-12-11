@@ -27,6 +27,46 @@ class EmpleadoCampoExtra extends Model
     const UPDATED_AT = 'edicion';
 
     // Relación con el modelo Empleado
+    public function getValorAttribute($value): ?string
+    {
+        return \App\Casts\EmpleadoFieldEncryption::decrypt($value);
+    }
+
+    protected static function booted(): void
+    {
+        static::saving(function (self $campo): void {
+            $encryption = \App\Casts\EmpleadoFieldEncryption::class;
+
+            $nombre = $campo->getAttributes()['nombre'] ?? '';
+            $valor = $campo->getAttributes()['valor'] ?? null;
+
+            if ($valor === null || $valor === '') {
+                return;
+            }
+
+            $original = $campo->getRawOriginal('valor');
+
+            $requiereCifrado = in_array(
+                $nombre,
+                config('empleados_campos_extra.campos_cifrado', []),
+                true
+            ) || $encryption::isEncrypted($original);
+
+            if (! $requiereCifrado) {
+                return;
+            }
+
+            if ($valor === $original && $encryption::isEncrypted($original)) {
+                return;
+            }
+
+            $campo->valor = $encryption::prepareForStorage(
+                (string) $valor,
+                $original
+            );
+        });
+    }
+
     public function empleado()
     {
         return $this->belongsTo(Empleado::class, 'id_empleado');
