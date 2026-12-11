@@ -78,6 +78,7 @@ final class EvaluadorJornadaInterna
             'segundos_presencia'=>null,'segundos_operativos'=>null,'segundos_comida'=>null,'segundos_descanso'=>null,
             'segundos_personal'=>null,'segundos_traslado'=>null,'segundos_sin_clasificar'=>null,
             'segundos_intermedios_en_horario'=>null,'segundos_estimados_adicionales_descanso'=>null,'segundos_netos_estimados'=>null,
+            'segundos_ordinarios_estimados'=>null,'segundos_operativos_fuera_horario'=>null,
             'origen'=>'no_evaluable'];
         if ($segundos===null || !$entrada || !$salida) return $r;
         $presencia=self::segundos($salida)-self::segundos($entrada);
@@ -109,6 +110,12 @@ final class EvaluadorJornadaInterna
         $estimado=min($faltante,$trabajoNormal);
         $r['segundos_estimados_adicionales_descanso']=$estimado;
         $r['segundos_netos_estimados']=$r['segundos_operativos']-$estimado;
+        // Mantener el neto descriptivo original como evidencia. Las horas ordinarias
+        // sólo incluyen intervalos de trabajo y traslado dentro del horario.
+        $trasladoNormal=0;
+        foreach ($pausas as $p) if ($p['clase']==='transfer') $trasladoNormal+=$interseccion($p);
+        $r['segundos_ordinarios_estimados']=$trabajoNormal+$trasladoNormal-$estimado;
+        $r['segundos_operativos_fuera_horario']=$r['segundos_netos_estimados']-$r['segundos_ordinarios_estimados'];
         $r['origen']=$estimado>0?($intermedios>0?'mixto':'configurado'):($intermedios>0?'registrado':'sin_descuento');
         return $r;
     }
@@ -134,12 +141,74 @@ final class EvaluadorJornadaInterna
         return ['segundos'=>$eventos[0]*60,'solo_retardo'=>count($partes)===2];
     }
 
-    /** La duración es evidencia de intervalos, no tiempo efectivo ni base de pago. */
-    public static function evaluar(string $fecha, array $horario, array $movs, array $festivos=[], bool $limiteAmbiguo=false): array
+    /** Identificar la regularización por evidencia estructurada, no sólo por origen api. */
+    private static function origenes(array $movs,string $fecha,string $zonaAudit,int $ahora): array
     {
+        $porId=[]; foreach ($movs as $m) $porId[(int)$m['id']]=$m;
+        $result=[];
+        foreach ($movs as $m) {
+            $meta=$m['metadata']??null;
+            if (is_string($meta)) $meta=json_decode($meta,true);
+            if (!is_array($meta)) $meta=[];
+            $id=(int)$m['id']; $tipo='original'; $futura=false; $anticipada=false; $administrativa=false;
+            $audit=$meta['admin_audit_history']??[];
+            if (is_array($audit)) foreach ($audit as $a) {
+                if (!is_array($a) || ($a['source']??null)!=='comunicacion360_admin' || (int)($a['admin_user_id']??0)<=0) continue;
+                $administrativa=true;
+                if (($a['new']['check_time']??null)!==($m['check_time']??null)) continue;
+                try {
+                    if (!empty($a['changed_at']) && !empty($m['timezone']) &&
+                        new \DateTimeImmutable($a['changed_at'],new \DateTimeZone($zonaAudit)) < new \DateTimeImmutable($m['check_time'],new \DateTimeZone($m['timezone']))) $anticipada=true;
+                } catch (\Exception) { $anticipada=true; }
+            }
+            if ($administrativa || (($m['origen']??null)==='manual' && ($m['metodo_validacion']??null)==='admin')) $tipo='administrativa';
+            try {
+                if (!empty($m['timezone']) && self::hora(substr($m['check_time'],11))!==null)
+                    $futura=(new \DateTimeImmutable($m['check_time'],new \DateTimeZone($m['timezone'])))->getTimestamp()>$ahora;
+            } catch (\Exception) { /* El evaluador verifica la zona. */ }
+            $reg=$meta['regularization']??null;
+            if (($m['origen']??null)==='api' && ($m['metodo_validacion']??null)==='regularizacion_colaborador' && !($administrativa && ($m['estatus_validacion']??null)==='valida')) {
+                $tipo='regularizada_sin_verificar';
+                if (!$administrativa && is_array($reg) && ($reg['version']??null)===1 &&
+                    ($reg['source']['channel']??null)==='miportal' && ($reg['source']['performed_by']['type']??null)==='employee' &&
+                    (int)($m['id_empleado']??0)>0 && (int)($reg['source']['performed_by']['id']??0)===(int)$m['id_empleado'] &&
+                    ($m['estatus_validacion']??null)==='advertida' && ($m['tipo']??null)==='out' && ($m['clase']??null)==='work' &&
+                    in_array($m['observacion']??null,['regularized_movement_by_employee','regularized_checkout_by_employee'],true) &&
+                    ($reg['resolution']['reason']??null)==='scheduled_checkout_time' && ($reg['resolution']['overtime_authorized']??null)===false &&
+                    ($reg['resolution']['effective_at']??$reg['resolution']['effective_checkout_at']??null)===$m['check_time'] &&
+                    ($reg['resolution']['timezone']??null)===($m['timezone']??null) && !empty($m['timezone'])) {
+                    $o=$reg['original']??[]; $original=$porId[(int)($o['movement_id']??$o['checkin_id']??0)]??null;
+                    if ($original && ($original['tipo']??null)==='in' && ($original['clase']??null)==='work' &&
+                        in_array($original['origen']??null,['geoloc','biometrico'],true) &&
+                        ($o['movement_tipo']??$o['checkin_tipo']??null)==='in' && ($o['movement_clase']??$o['checkin_clase']??null)==='work' &&
+                        ($o['movement_at']??$o['checkin_at']??null)===$original['check_time'] &&
+                        ($o['movement_fecha']??$o['checkin_fecha']??null)===$fecha && ($original['fecha']??null)===$fecha &&
+                        $original['check_time']<$m['check_time'] && (int)($original['id_asignacion']??0)>0 &&
+                        (int)$original['id_asignacion']===(int)($m['id_asignacion']??0) &&
+                        (int)($original['id_empleado']??0)===(int)$m['id_empleado'] &&
+                        (int)($original['id_portal']??0)===(int)($m['id_portal']??0) && (int)($original['id_cliente']??0)===(int)($m['id_cliente']??0) &&
+                        $id===(int)end($movs)['id']) {
+                        try {
+                            $confirm=$reg['resolution']['confirmed_at']??null;
+                            if (is_string($confirm) && preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D',$confirm) && $confirm>=$m['check_time'] &&
+                                (new \DateTimeImmutable($confirm,new \DateTimeZone($m['timezone'])))->getTimestamp()<=$ahora) $tipo='regularizada_colaborador';
+                        } catch (\Exception) { /* Mantener revisión. */ }
+                    }
+                }
+            }
+            $result[$id]=['tipo'=>$tipo,'futura'=>$futura,'anticipada'=>$anticipada,'administrativa'=>$administrativa];
+        }
+        return $result;
+    }
+
+    /** La duración es evidencia de intervalos, no tiempo efectivo ni base de pago. */
+    public static function evaluar(string $fecha, array $horario, array $movs, array $festivos=[], bool $limiteAmbiguo=false,string $zonaAudit="America/Mexico_City",?int $ahora=null): array
+    {
+        $ahora??=time();
         usort($movs,static fn($a,$b)=>[$a['check_time'],$a['id']]<=>[$b['check_time'],$b['id']]);
         $flags=[]; $intervalos=[]; $pausas=[]; $entrada=null; $salida=null; $inicio=null; $pausa=null; $ultimo=null; $seg=0; $consistente=true;
         $hs=$horario['estado'];
+        $origenes=self::origenes($movs,$fecha,$zonaAudit,$ahora); $regularizada=false; $admin=false;
         if ($hs==='sin_horario') $flags[]='sin_horario';
         elseif (!in_array($hs,['diurno','descanso'],true)) $flags[]=$hs;
         // El estado de captura y el contexto historico son independientes.
@@ -149,7 +218,7 @@ final class EvaluadorJornadaInterna
             && (int)($horario['asignacion']??0)>0;
         if ($miPortalVinculada) {
             foreach ($movs as $m) {
-                if (!in_array($m['origen']??null,['geoloc','biometrico'],true)
+                if ((!in_array($m['origen']??null,['geoloc','biometrico'],true) && $origenes[(int)$m['id']]['tipo']!=='regularizada_colaborador')
                     || !in_array($m['estatus_validacion']??null,['valida','advertida'],true)
                     || (int)($m['id_asignacion']??0)!==(int)$horario['asignacion']) {
                     $miPortalVinculada=false;
@@ -164,14 +233,21 @@ final class EvaluadorJornadaInterna
         if ($festivos) $flags[]='festivo_configurado';
         if (!$movs) {
             $flags[]='sin_checadas';
-            return ['estado'=>$hs==='descanso'&&!$limiteAmbiguo&&($horario['historico_confirmado']??true)?'descanso':'sin_checadas','avisos'=>$flags,'entrada'=>null,'salida'=>null,'segundos_registrados'=>null,'segundos_retardo'=>null,'retardo_origen'=>null,'segundos_salida_anticipada'=>null,'segundos_adicionales'=>null,'intervalos'=>[],'pausas'=>[],'movimientos'=>[],'descanso'=>self::descanso($horario,null,[],[],null,null,$flags)];
+            return ['estado'=>$hs==='descanso'&&!$limiteAmbiguo&&($horario['historico_confirmado']??true)?'descanso':'sin_checadas','avisos'=>$flags,'entrada'=>null,'salida'=>null,'segundos_registrados'=>null,'segundos_retardo'=>null,'retardo_origen'=>null,'segundos_salida_anticipada'=>null,'segundos_adicionales'=>null,'segundos_adicionales_estimados'=>null,'segundos_posteriores_registrados'=>null,'intervalos'=>[],'pausas'=>[],'movimientos'=>[],'descanso'=>self::descanso($horario,null,[],[],null,null,$flags)];
         }
         $zonas=[]; $sinZona=false; $observadaEntrada=null; $observadaSalida=null;
         $retardoRegistrado=null; $primeraEntrada=true;
-        foreach ($movs as $m) {
+        foreach ($movs as &$m) {
+            $o=$origenes[(int)$m['id']]; $m['origen_detalle']=$o['tipo'];
+            unset($m['metadata']);
+            if ($o['futura']) $flags[]='checada_futura';
+            if ($o['anticipada']) $flags[]='captura_administrativa_anticipada';
+            if ($o['administrativa'] || $o['tipo']==='administrativa') $admin=true;
+            if ($o['tipo']==='regularizada_colaborador') { $regularizada=true; $flags[]='regularizada_colaborador'; }
+            if ($o['tipo']==='regularizada_sin_verificar') $flags[]='validacion_advertida';
             $esEntrada=$m['clase']==='work' && $m['tipo']==='in';
             if ($esEntrada) $observadaEntrada??=substr($m['check_time'],11);
-            if (($m['estatus_validacion']??null)==='advertida') {
+            if (($m['estatus_validacion']??null)==='advertida' && $o['tipo']!=='regularizada_colaborador') {
                 $incidencia=self::retardoMiPortal($m,$primeraEntrada && $esEntrada);
                 if ($incidencia['segundos']!==null && (string)($m['fecha']??'')===$fecha && substr($m['check_time'],0,10)===$fecha && self::hora(substr($m['check_time'],11))!==null) {
                     $retardoRegistrado=$incidencia['segundos'];
@@ -181,6 +257,7 @@ final class EvaluadorJornadaInterna
             if ($esEntrada) $primeraEntrada=false;
             if ($m['clase']==='work' && $m['tipo']==='out') $observadaSalida=substr($m['check_time'],11);
         }
+        unset($m);
         foreach ($movs as $m) {
             $hora=substr($m['check_time'],11);
             if (substr($m['check_time'],0,10)!==$fecha || self::hora($hora)===null || (string)$m['fecha']!==$fecha || $ultimo===$m['check_time']) { $flags[]='secuencia_ambigua'; $consistente=false; break; }
@@ -199,6 +276,8 @@ final class EvaluadorJornadaInterna
                 $pausas[]=$pausa+['hasta'=>$hora]; $pausa=null; $inicio=$hora;
             } else { $flags[]='secuencia_ambigua'; $consistente=false; break; }
         }
+        // Una jornada abierta puede ser normal mientras no llegue su cierre programado.
+        $abierta=$consistente && $entrada!==null && $salida===null && ($inicio!==null || $pausa!==null);
         if ($inicio!==null || $pausa!==null || !$entrada || !$salida) { $flags[]='incompleta'; $consistente=false; }
         // Comparar desplazamientos efectivos en la fecha, no nombres de zona.
         // El calculo por hora local exige un dia completo sin cambios de offset.
@@ -222,8 +301,8 @@ final class EvaluadorJornadaInterna
             } catch (\Exception) { $flags[]='zona_incompatible'; $consistente=false; }
         }
         if ($hs==='descanso' && ($horario['historico_confirmado']??true)) $flags[]='movimientos_en_descanso';
-        $segundos=$consistente && !$limiteAmbiguo && in_array($hs,['diurno','descanso','sin_horario'],true)?$seg:null;
-        $retardo=$retardoRegistrado; $temprana=$adicional=null;
+        $segundos=$consistente && !$limiteAmbiguo && !array_intersect($flags,['checada_futura','captura_administrativa_anticipada']) && in_array($hs,['diurno','descanso','sin_horario'],true)?$seg:null;
+        $retardo=$retardoRegistrado; $temprana=$adicional=$adicionalEstimado=$posteriorRegistrado=null;
         $retardoOrigen=$retardoRegistrado!==null?'miportal_registrado':null;
         if ($segundos!==null && $hs==='diurno' && ($horario['historico_confirmado']??true) && !$festivos && !in_array('validacion_advertida',$flags,true)) {
             $delta=self::segundos($entrada)-self::segundos($horario['entrada']);
@@ -232,18 +311,53 @@ final class EvaluadorJornadaInterna
                 $retardo=intdiv(max(0,$delta-$horario['tolerancia_entrada']*60),60)*60;
                 $retardoOrigen='horario_confirmado';
             }
-            $delta=self::segundos($horario['salida'])-self::segundos($salida);
-            $temprana=$delta>$horario['tolerancia_salida']*60?$delta:0;
-            $adicional=0;
-            foreach ($intervalos as $i) $adicional+=max(0,self::segundos($i['hasta'])-max(self::segundos($i['desde']),self::segundos($horario['salida'])));
-            if ($temprana) $flags[]='salida_anticipada';
-            if ($adicional) $flags[]='tiempo_adicional';
+            if (!$regularizada && !$admin) {
+                $delta=self::segundos($horario['salida'])-self::segundos($salida);
+                $temprana=$delta>$horario['tolerancia_salida']*60?$delta:0;
+                $posteriorRegistrado=self::adicional($intervalos,$horario);
+                // La tolerancia determina el aviso, no recorta el tiempo registrado.
+                $adicional=self::superaToleranciaSalida($salida,$horario)?$posteriorRegistrado:0;
+                if ($temprana) $flags[]='salida_anticipada';
+                if ($adicional) $flags[]='tiempo_adicional';
+            }
+        }
+        if ($segundos!==null && $hs==='diurno' && !$festivos && !$regularizada && !$admin && $miPortalVinculada &&
+            ($horario['historico_confirmado']??true)===false && !array_intersect($flags,['validacion_advertida','hora_reportada','archivo_sin_validacion_captura'])) {
+            $posteriorRegistrado=self::adicional($intervalos,$horario);
+            $adicionalEstimado=self::superaToleranciaSalida($salida,$horario)?$posteriorRegistrado:0;
+            if ($adicionalEstimado>0) $flags[]='tiempo_adicional_estimado';
         }
         if ($retardo>0) $flags[]='retardo';
         // Las incidencias descriptivas no son problemas de integridad.
         // No publicar intervalos parciales como totales. Mostrar siempre la evidencia original.
-        $alertas=array_diff($flags,['archivo_sin_validacion_captura','hora_reportada','horario_miportal_referencia','retardo','salida_anticipada','tiempo_adicional']);
-        $estado=$segundos===null?'revision':($hs==='sin_horario'?'sin_horario':($alertas?'revision':'registros_completos'));
-        return ['estado'=>$estado,'avisos'=>array_values(array_unique($flags)),'entrada'=>$observadaEntrada,'salida'=>$observadaSalida,'segundos_registrados'=>$segundos,'segundos_retardo'=>$retardo,'retardo_origen'=>$retardoOrigen,'segundos_salida_anticipada'=>$temprana,'segundos_adicionales'=>$adicional,'intervalos'=>$segundos===null?[]:$intervalos,'pausas'=>$segundos===null?[]:$pausas,'movimientos'=>$movs,'descanso'=>self::descanso($horario,$segundos,$intervalos,$pausas,$entrada,$salida,$flags)];
+        $alertas=array_diff($flags,['archivo_sin_validacion_captura','hora_reportada','horario_miportal_referencia','retardo','salida_anticipada','tiempo_adicional','regularizada_colaborador','tiempo_adicional_estimado']);
+        $enCurso=$abierta && $hs==='diurno' && !$admin && !$regularizada && !$festivos && !$limiteAmbiguo
+            && !$sinZona && count($offsets)===1
+            && !array_diff($flags,['incompleta','horario_miportal_referencia','retardo'])
+            && self::antesDelCierre($fecha,$horario,$ahora);
+        if ($enCurso) $flags=array_values(array_diff($flags,['incompleta']));
+        $estado=$enCurso?'en_curso':($segundos===null?'revision':($hs==='sin_horario'?'sin_horario':($alertas?'revision':'registros_completos')));
+        return ['estado'=>$estado,'avisos'=>array_values(array_unique($flags)),'entrada'=>$observadaEntrada,'salida'=>$observadaSalida,'segundos_registrados'=>$segundos,'segundos_retardo'=>$retardo,'retardo_origen'=>$retardoOrigen,'segundos_salida_anticipada'=>$temprana,'segundos_adicionales'=>$adicional,'segundos_adicionales_estimados'=>$adicionalEstimado,'segundos_posteriores_registrados'=>$posteriorRegistrado,'intervalos'=>$segundos===null?[]:$intervalos,'pausas'=>$segundos===null?[]:$pausas,'movimientos'=>$movs,'descanso'=>self::descanso($horario,$segundos,$intervalos,$pausas,$entrada,$salida,$flags)];
+    }
+    private static function antesDelCierre(string $fecha,array $horario,int $ahora): bool
+    {
+        try {
+            $tz=new \DateTimeZone($horario['timezone']);
+            $local=(new \DateTimeImmutable('@'.$ahora))->setTimezone($tz);
+            return $local->format('Y-m-d')===$fecha
+                && $local->format('H:i:s')<$horario['salida'];
+        } catch (\Exception) { return false; }
+    }
+
+    private static function superaToleranciaSalida(string $salida,array $horario): bool
+    {
+        return self::segundos($salida)-self::segundos($horario['salida']) > $horario['tolerancia_salida']*60;
+    }
+
+    private static function adicional(array $intervalos,array $horario): int
+    {
+        $total=0;
+        foreach ($intervalos as $i) $total+=max(0,self::segundos($i['hasta'])-max(self::segundos($i['desde']),self::segundos($horario['salida'])));
+        return $total;
     }
 }

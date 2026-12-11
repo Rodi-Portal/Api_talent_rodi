@@ -24,7 +24,7 @@ final class CentroAsistenciaInterna
             ->orderBy('nombre')->orderBy('paterno')->orderBy('id')->paginate(25,['id','id_empleado','nombre','paterno','materno','fecha_ingreso','fecha_salida'],'page',$pagina);
         $ids=$empleados->getCollection()->pluck('id')->map(fn($v)=>(int)$v)->all();
         $dias=[]; for($d=new \DateTimeImmutable($desde);$d->format('Y-m-d')<=$hasta;$d=$d->modify('+1 day')) $dias[]=$d->format('Y-m-d');
-        $movs=$db->table('checadas')->where('id_portal',$portal)->where('id_cliente',$cliente)->whereIn('id_empleado',$ids)->whereBetween('check_time',[$anterior.' 00:00:00',$hasta.' 23:59:59'])->orderBy('check_time')->orderBy('id')->limit(30001)->get(['id','id_portal','id_cliente','id_empleado','id_asignacion','fecha','check_time','tipo','clase','origen','timezone','estatus_validacion','observacion']);
+        $movs=$db->table('checadas')->where('id_portal',$portal)->where('id_cliente',$cliente)->whereIn('id_empleado',$ids)->whereBetween('check_time',[$anterior.' 00:00:00',$hasta.' 23:59:59'])->orderBy('check_time')->orderBy('id')->limit(30001)->get(['id','id_portal','id_cliente','id_empleado','id_asignacion','fecha','check_time','tipo','clase','origen','timezone','estatus_validacion','observacion','metodo_validacion','metadata']);
         if ($movs->count()>30000) throw ValidationException::withMessages(['periodo'=>'Demasiadas checadas; consulta un periodo menor o un empleado.']);
         $porDia=[]; foreach($movs as $m) $porDia[(int)$m->id_empleado][substr($m->check_time,0,10)][]=(array)$m;
         $asignaciones=$db->table(AsignacionHorarioInternaService::TABLE)->where('id_portal',$portal)->where('id_cliente',$cliente)->whereIn('id_empleado',[0,...$ids])->where('vigente_desde','<=',$hasta)->where(fn($q)=>$q->whereNull('vigente_hasta')->orWhere('vigente_hasta','>=',$anterior))->limit(10001)->get();
@@ -65,7 +65,7 @@ final class CentroAsistenciaInterna
         $historico=new AttendanceHistoricalAssignmentService();
         // Calendario compartido vigente al consultar, no certifica el calendario histórico ni sustituye permisos.
         $festivos=$db->table('festivos_cliente as a')->join('festivos_catalogo as f',fn($j)=>$j->on('a.id_festivo','=','f.id')->on('a.id_portal','=','f.id_portal'))->where('a.id_portal',$portal)->where('a.id_cliente',$cliente)->where('a.activo',1)->whereBetween('f.fecha',[$desde,$hasta])->get(['f.fecha','f.nombre','a.es_laborado'])->groupBy('fecha');
-        $filas=[];$resumen=['jornadas_con_checadas'=>0,'registros_completos'=>0,'requieren_revision'=>0,'sin_horario'=>0,'sin_checadas'=>0,'retardos'=>0,'salidas_anticipadas'=>0,'tiempo_adicional'=>0];
+        $filas=[];$resumen=['jornadas_con_checadas'=>0,'registros_completos'=>0,'en_curso'=>0,'requieren_revision'=>0,'sin_horario'=>0,'sin_checadas'=>0,'retardos'=>0,'salidas_anticipadas'=>0,'tiempo_adicional'=>0,'tiempo_adicional_estimado'=>0];
         foreach($empleados as $e) {
             $id=(int)$e->id; $intervalos=array_merge($porEmpleado[0]??[],$porEmpleado[$id]??[]);
             $asignacionesMiPortal=$legacyPorEmpleado->get($id,collect());
@@ -89,16 +89,18 @@ final class CentroAsistenciaInterna
                 $fueraVigencia=($e->fecha_ingreso && $e->fecha_ingreso!=='0000-00-00' && $fecha<$e->fecha_ingreso)||($e->fecha_salida && $e->fecha_salida!=='0000-00-00' && $fecha>$e->fecha_salida);
                 if (!$m && $fueraVigencia) continue;
                 $f=$festivos->get($fecha,collect())->map(fn($r)=>(array)$r)->all();
-                $r=EvaluadorJornadaInterna::evaluar($fecha,$h,$m,$f,$ambigua||$fueraVigencia);
+                $r=EvaluadorJornadaInterna::evaluar($fecha,$h,$m,$f,$ambigua||$fueraVigencia,$zonaAudit,$ahora);
                 // La observación se usa en el servidor; no ampliar la exposición de datos originales.
-                foreach ($r['movimientos'] as &$movimiento) unset($movimiento['observacion']);
+                foreach ($r['movimientos'] as &$movimiento) unset($movimiento['observacion'],$movimiento['metadata']);
                 unset($movimiento);
                 if ($fueraVigencia) $r['avisos'][]='vigencia_empleado';
                 if ($m) $resumen['jornadas_con_checadas']++; else $resumen['sin_checadas']++;
                 if ($r['estado']==='registros_completos') $resumen['registros_completos']++;
+                if ($r['estado']==='en_curso') $resumen['en_curso']++;
                 if ($r['estado']==='revision') $resumen['requieren_revision']++;
                 if ($h['estado']==='sin_horario' && $m) $resumen['sin_horario']++;
                 foreach(['segundos_retardo'=>'retardos','segundos_salida_anticipada'=>'salidas_anticipadas','segundos_adicionales'=>'tiempo_adicional'] as $k=>$v) if ($r[$k]>0) $resumen[$v]++;
+                if ($r['segundos_adicionales_estimados']>0) $resumen['tiempo_adicional_estimado']++;
                 $filas[]=['empleado_id'=>$id,'numero'=>$e->id_empleado,'nombre'=>trim(implode(' ',[$e->nombre,$e->paterno,$e->materno])),'fecha'=>$fecha,'horario'=>$h,'festivos'=>$f]+$r;
             }
         }
