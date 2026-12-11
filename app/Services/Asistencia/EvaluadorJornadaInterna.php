@@ -21,7 +21,7 @@ final class EvaluadorJornadaInterna
         try { $tz = new \DateTimeZone($h['timezone']); } catch (\Exception) { return ['estado'=>'horario_ambiguo']; }
         $dia = (int)(new \DateTimeImmutable($fecha))->format('w');
         $ds = array_values(array_filter($h['detalles'], static fn($d) => is_array($d) && isset($d['dia_semana']) && (int)$d['dia_semana'] === $dia));
-        $base = ['nombre'=>(string)($h['nombre'] ?? ''), 'timezone'=>$tz->getName(), 'asignacion'=>(int)$a['id'], 'origen'=>$individual?'individual':'sucursal'];
+        $base = ['nombre'=>(string)($h['nombre'] ?? ''), 'timezone'=>$tz->getName(), 'asignacion'=>(int)$a['id'], 'id_horario'=>(int)($h['id_horario']??$a['id_horario']??0), 'origen'=>$individual?'individual':'sucursal'];
         if (count($ds)!==1 || !in_array($ds[0]['labora'] ?? null,[0,1,'0','1',false,true],true)) return ['estado'=>'horario_ambiguo']+$base;
         $d=$ds[0];
         if (!(bool)$d['labora']) return ['estado'=>'descanso']+$base;
@@ -45,6 +45,23 @@ final class EvaluadorJornadaInterna
     private static function segundos(string $v): int
     { return (int)substr($v,0,2)*3600+(int)substr($v,3,2)*60+(int)substr($v,6,2); }
 
+    /** Offset constante durante toda la fecha local; null si hay transicion. */
+    private static function offsetDiario(string $fecha,string $zona): ?int
+    {
+        $tz=new \DateTimeZone($zona);
+        $inicio=new \DateTimeImmutable($fecha.' 00:00:00',$tz);
+        $fin=$inicio->modify('+1 day');
+        $a=$inicio->getTimestamp(); $b=$fin->getTimestamp();
+        if ($inicio->format('Y-m-d H:i:s')!==$fecha.' 00:00:00' ||
+            $fin->format('H:i:s')!=='00:00:00' || $b-$a!==86400) return null;
+        $offset=$inicio->getOffset();
+        if ($fin->modify('-1 second')->getOffset()!==$offset) return null;
+        foreach ($tz->getTransitions($a,$b) ?: [] as $transicion) {
+            if ($transicion['ts']<$b && $transicion['offset']!==$offset) return null;
+        }
+        return $offset;
+    }
+
     /** La duración es evidencia de intervalos, no tiempo efectivo ni base de pago. */
     public static function evaluar(string $fecha, array $horario, array $movs, array $festivos=[], bool $limiteAmbiguo=false): array
     {
@@ -53,11 +70,29 @@ final class EvaluadorJornadaInterna
         $hs=$horario['estado'];
         if ($hs==='sin_horario') $flags[]='sin_horario';
         elseif (!in_array($hs,['diurno','descanso'],true)) $flags[]=$hs;
+        // El estado de captura y el contexto historico son independientes.
+        // Solo registros directos con la misma referencia original son informativos.
+        // No habilita comparaciones de horario ni modifica la validacion original.
+        $miPortalVinculada=$hs==='diurno' && $movs && ($horario['origen']??null)==='miportal_referencia'
+            && (int)($horario['asignacion']??0)>0;
+        if ($miPortalVinculada) {
+            foreach ($movs as $m) {
+                if (!in_array($m['origen']??null,['geoloc','biometrico'],true)
+                    || !in_array($m['estatus_validacion']??null,['valida','advertida'],true)
+                    || (int)($m['id_asignacion']??0)!==(int)$horario['asignacion']) {
+                    $miPortalVinculada=false;
+                    break;
+                }
+            }
+        }
+        if (($horario['historico_confirmado']??true)===false) {
+            $flags[]=$miPortalVinculada?'horario_miportal_referencia':'horario_no_confirmado';
+        }
         if ($limiteAmbiguo) $flags[]='limite_jornada';
         if ($festivos) $flags[]='festivo_configurado';
         if (!$movs) {
             $flags[]='sin_checadas';
-            return ['estado'=>$hs==='descanso'&&!$limiteAmbiguo?'descanso':'sin_checadas','avisos'=>$flags,'entrada'=>null,'salida'=>null,'segundos_registrados'=>null,'segundos_retardo'=>null,'segundos_salida_anticipada'=>null,'segundos_adicionales'=>null,'intervalos'=>[],'pausas'=>[],'movimientos'=>[]];
+            return ['estado'=>$hs==='descanso'&&!$limiteAmbiguo&&($horario['historico_confirmado']??true)?'descanso':'sin_checadas','avisos'=>$flags,'entrada'=>null,'salida'=>null,'segundos_registrados'=>null,'segundos_retardo'=>null,'segundos_salida_anticipada'=>null,'segundos_adicionales'=>null,'intervalos'=>[],'pausas'=>[],'movimientos'=>[]];
         }
         $zonas=[]; $sinZona=false; $observadaEntrada=null; $observadaSalida=null;
         foreach ($movs as $m) {
@@ -84,18 +119,31 @@ final class EvaluadorJornadaInterna
             } else { $flags[]='secuencia_ambigua'; $consistente=false; break; }
         }
         if ($inicio!==null || $pausa!==null || !$entrada || !$salida) { $flags[]='incompleta'; $consistente=false; }
-        // No unir horas de distintas zonas. Los archivos sin zona conservan la hora de origen.
-        if (count($zonas)>1 || (isset($horario['timezone']) && $zonas && !isset($zonas[$horario['timezone']]))) { $flags[]='zona_incompatible'; $consistente=false; }
+        // Comparar desplazamientos efectivos en la fecha, no nombres de zona.
+        // El calculo por hora local exige un dia completo sin cambios de offset.
         if ($sinZona && $zonas) { $flags[]='zona_no_confirmada'; $consistente=false; }
         if (!$zonas && $sinZona) $flags[]='hora_reportada';
+        $offsets=[];
         foreach (array_keys($zonas) as $zona) {
-            try { $tz=new \DateTimeZone($zona); $d=new \DateTimeImmutable($fecha.' 00:00:00',$tz); if ($d->modify('+1 day')->getTimestamp()-$d->getTimestamp()!==86400) { $flags[]='cambio_horario'; $consistente=false; } }
-            catch (\Exception) { $flags[]='zona_incompatible'; $consistente=false; }
+            try {
+                $offset=self::offsetDiario($fecha,(string)$zona);
+                if ($offset===null) { $flags[]='cambio_horario'; $consistente=false; }
+                else $offsets[$offset]=true;
+            } catch (\Exception) { $flags[]='zona_incompatible'; $consistente=false; }
         }
-        if ($hs==='descanso') $flags[]='movimientos_en_descanso';
+        if (count($offsets)>1) { $flags[]='zona_incompatible'; $consistente=false; }
+        if (isset($horario['timezone']) && $zonas && count($offsets)===1) {
+            try {
+                $offsetHorario=self::offsetDiario($fecha,$horario['timezone']);
+                if ($offsetHorario===null || !isset($offsets[$offsetHorario])) {
+                    $flags[]='zona_incompatible'; $consistente=false;
+                }
+            } catch (\Exception) { $flags[]='zona_incompatible'; $consistente=false; }
+        }
+        if ($hs==='descanso' && ($horario['historico_confirmado']??true)) $flags[]='movimientos_en_descanso';
         $segundos=$consistente && !$limiteAmbiguo && in_array($hs,['diurno','descanso','sin_horario'],true)?$seg:null;
         $retardo=$temprana=$adicional=null;
-        if ($segundos!==null && $hs==='diurno' && !$festivos && !in_array('validacion_advertida',$flags,true)) {
+        if ($segundos!==null && $hs==='diurno' && ($horario['historico_confirmado']??true) && !$festivos && !in_array('validacion_advertida',$flags,true)) {
             $delta=self::segundos($entrada)-self::segundos($horario['entrada']);
             $retardo=$delta>$horario['tolerancia_entrada']*60?$delta:0;
             $delta=self::segundos($horario['salida'])-self::segundos($salida);
@@ -107,7 +155,7 @@ final class EvaluadorJornadaInterna
             if ($adicional) $flags[]='tiempo_adicional';
         }
         // No publicar intervalos parciales como totales. Mostrar siempre la evidencia original.
-        $alertas=array_diff($flags,['archivo_sin_validacion_captura','hora_reportada']);
+        $alertas=array_diff($flags,['archivo_sin_validacion_captura','hora_reportada','horario_miportal_referencia']);
         $estado=$segundos===null?'revision':($hs==='sin_horario'?'sin_horario':($alertas?'revision':'registros_completos'));
         return ['estado'=>$estado,'avisos'=>array_values(array_unique($flags)),'entrada'=>$observadaEntrada,'salida'=>$observadaSalida,'segundos_registrados'=>$segundos,'segundos_retardo'=>$retardo,'segundos_salida_anticipada'=>$temprana,'segundos_adicionales'=>$adicional,'intervalos'=>$segundos===null?[]:$intervalos,'pausas'=>$segundos===null?[]:$pausas,'movimientos'=>$movs];
     }
