@@ -13,7 +13,7 @@ use App\Services\Auditoria\AuditoriaService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
-/** Acceso administrativo de Interna al catálogo común, sin editar horarios en uso. */
+/** Acceso administrativo de Interna al catálogo común. */
 class HorariosCompartidosController extends Controller
 {
     public function __construct(
@@ -29,15 +29,23 @@ class HorariosCompartidosController extends Controller
         $data['puede_crear'] = $this->permissions->canAdminGlobal(
             (int) $admin->id, (int) $admin->id_rol, 'comunicacion.politicas_asistencia.crear'
         );
-        $data['puede_versionar'] = $data['puede_crear'] && $this->permissions->canAdminGlobal(
+        $data['puede_editar'] = $this->permissions->canAdminGlobal(
             (int) $admin->id, (int) $admin->id_rol, 'comunicacion.politicas_asistencia.editar'
         );
-        $data['zonas_horarias'] = DB::connection('portal_main')
-            ->table('checador_timezones')
-            ->where('activo', 1)
-            ->orderBy('orden')->orderBy('codigo')
-            ->get(['codigo', 'label_es', 'label_en', 'offset_label']);
+        $data['puede_versionar'] = $data['puede_crear'] && $data['puede_editar'];
         return response()->json($data, $response->getStatusCode());
+    }
+
+    public function impacto(Request $request, int $id)
+    {
+        return $this->catalogo->impacto($request, $id);
+    }
+
+    public function update(Request $request, int $id)
+    {
+        $request->validate(['id_cliente' => ['required', 'integer', 'min:1']]);
+        $request->attributes->set('horario_modulo', 'comunicacion');
+        return $this->catalogo->update($request, $id);
     }
 
     /** Crear una versión independiente. No modifica ni desactiva la original. */
@@ -130,6 +138,7 @@ class HorariosCompartidosController extends Controller
         }
         // No aceptar identificadores externos, ni modificaciones de plantillas o asignaciones.
         $request->replace($data);
+        $request->attributes->set('horario_modulo', 'comunicacion');
         return $this->catalogo->store($request);
     }
 }

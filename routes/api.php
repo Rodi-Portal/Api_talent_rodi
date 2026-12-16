@@ -811,6 +811,15 @@ Route::middleware(['api'])->group(function () {
             )->middleware(
                 'admin.permission:comunicacion.politicas_asistencia.ver'
             );
+            Route::get('/horarios/{id}/impacto',
+                [\App\Http\Controllers\Comunicacion\HorariosCompartidosController::class, 'impacto'])
+                ->whereNumber('id')->middleware('admin.permission:comunicacion.politicas_asistencia.ver');
+            Route::put('/horarios/{id}',
+                [\App\Http\Controllers\Comunicacion\HorariosCompartidosController::class, 'update'])
+                ->whereNumber('id')->middleware([
+                    'admin.permission:comunicacion.politicas_asistencia.ver',
+                    'admin.permission:comunicacion.politicas_asistencia.editar',
+                ]);
             Route::post(
                 '/horarios',
                 [\App\Http\Controllers\Comunicacion\HorariosCompartidosController::class, 'store']
@@ -2020,6 +2029,9 @@ Route::prefix('checador')->group(function () {
                 )->middleware(
                     'admin.permission:comunicacion360.checador.horarios.ver'
                 );
+
+                Route::get('/{id}/impacto', [ChecadorHorarioPlantillaController::class, 'impacto'])
+                    ->whereNumber('id')->middleware('admin.permission:comunicacion360.checador.horarios.ver');
 
                 Route::post(
                     '/',
