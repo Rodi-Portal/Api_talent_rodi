@@ -55,6 +55,136 @@ class ChecadorChecadaPlantillaController extends Controller
         ]);
     }
 
+    /** Catálogo laboral compartido: no expone configuración de registro de MiPortal. */
+    public function indexCompartidas(Request $request)
+    {
+        $data = $request->validate([
+            'id_cliente' => ['required', 'integer', 'min:1'],
+        ]);
+        $admin = $this->administrator($request);
+        $portal = (int) $admin->id_portal;
+        $cliente = (int) $data['id_cliente'];
+        $autorizados = $this->clientScope->authorizeRequestedClients($admin, [$cliente]);
+        if (!in_array($cliente, array_map('intval', $autorizados), true)) {
+            throw new AuthorizationException('Sucursal no autorizada.');
+        }
+
+        $plantillas = ChecadorChecadaPlantilla::query()
+            ->where('id_portal', $portal)
+            ->where('id_cliente', $cliente)
+            ->select(['id', 'id_portal', 'id_cliente', 'nombre', 'descripcion', 'activo'])
+            ->with(['horarios' => function ($q) use ($portal, $cliente) {
+                $q->where('checador_horario_plantillas.id_portal', $portal)
+                    ->where('checador_horario_plantillas.id_cliente', $cliente)
+                    ->select(['checador_horario_plantillas.id', 'checador_horario_plantillas.nombre',
+                        'checador_horario_plantillas.activo'])
+                    ->orderBy('checador_horario_plantillas.id');
+            }])
+            ->orderByDesc('id')->get();
+
+        return response()->json([
+            'ok' => true,
+            'puede_crear' => app(\App\Services\Auth\PermissionService::class)->canAdminGlobal((int) $admin->id, (int) $admin->id_rol, 'comunicacion.politicas_asistencia.crear'),
+            'puede_editar' => app(\App\Services\Auth\PermissionService::class)->canAdminGlobal((int) $admin->id, (int) $admin->id_rol, 'comunicacion.politicas_asistencia.editar'),
+            'data' => $plantillas->map(fn ($p) => [
+                'id' => (int) $p->id,
+                'id_portal' => (int) $p->id_portal,
+                'id_cliente' => (int) $p->id_cliente,
+                'nombre' => $p->nombre,
+                'descripcion' => $p->descripcion,
+                'activo' => (bool) $p->activo,
+                'token_edicion' => $this->tokenCompartido($p, $p->horarios),
+                'horarios' => $p->horarios->map(fn ($h) => [
+                    'id' => (int) $h->id,
+                    'nombre' => $h->nombre,
+                    'activo' => (bool) $h->activo,
+                    'obligatorio' => (bool) $h->pivot->obligatorio,
+                ])->values(),
+            ])->values(),
+        ]);
+    }
+
+    /** Contrato laboral: no acepta ni modifica métodos, geocercas o aprobadores. */
+    public function guardarCompartida(Request $request, ?int $id = null)
+    {
+        $data = $request->validate([
+            'id_cliente' => ['required', 'integer', 'min:1'],
+            'nombre' => ['required', 'string', 'max:150'],
+            'descripcion' => ['nullable', 'string', 'max:4000'],
+            'horarios' => ['required', 'array', 'min:1', 'max:100'],
+            'horarios.*' => ['required', 'integer', 'min:1', 'distinct'],
+            'token_edicion' => [$id === null ? 'prohibited' : 'required', 'string', 'regex:/^[a-f0-9]{64}$/D'],
+        ]);
+        // Defensa adicional: no aceptar campos de configuración exclusivos de 360.
+        $extra = array_diff(array_keys($request->all()), ['id_cliente', 'nombre', 'descripcion', 'horarios', 'token_edicion']);
+        if ($extra) throw ValidationException::withMessages(['politica' => 'La solicitud incluye campos fuera del contrato laboral.']);
+        $admin = $this->administrator($request);
+        $portal = (int) $admin->id_portal;
+        $cliente = (int) $data['id_cliente'];
+        $autorizados = $this->clientScope->authorizeRequestedClients($admin, [$cliente]);
+        if (!in_array($cliente, array_map('intval', $autorizados), true)) throw new AuthorizationException('Sucursal no autorizada.');
+        $nombre = trim($data['nombre']);
+        if ($nombre === '') throw ValidationException::withMessages(['nombre' => 'Indica el nombre de la política.']);
+        $descripcion = trim($data['descripcion'] ?? '') ?: null;
+        $ids = array_map('intval', $data['horarios']); sort($ids);
+        $db = DB::connection('portal_main');
+        return $db->transaction(function () use ($db, $admin, $portal, $cliente, $id, $data, $nombre, $descripcion, $ids, $request) {
+            if (!$db->table('cliente')->where('id_portal', $portal)->where('id', $cliente)->lockForUpdate()->first(['id'])) throw new AuthorizationException('Sucursal no disponible.');
+            $base = ChecadorChecadaPlantilla::query()->where('id_portal', $portal)->where('id_cliente', $cliente);
+            $p = $id === null ? null : (clone $base)->whereKey($id)->lockForUpdate()->firstOrFail();
+            $anteriores = $p ? $p->horarios()->where('checador_horario_plantillas.id_portal', $portal)->where('checador_horario_plantillas.id_cliente', $cliente)->orderBy('checador_horario_plantillas.id')->get() : collect();
+            if ($p && !hash_equals($this->tokenCompartido($p, $anteriores), $data['token_edicion'])) {
+                return response()->json(['ok' => false, 'message' => 'La política cambió. Actualiza el catálogo antes de guardar.'], 409);
+            }
+            $prevIds = $anteriores->pluck('id')->map(fn ($v) => (int) $v)->sort()->values()->all();
+            $cambiaHorarios = $prevIds !== $ids;
+            if ($p && $cambiaHorarios && $db->table('checador_asignaciones')->where('id_portal', $portal)->where('id_cliente', $cliente)->where('id_plantilla_checada', $id)->exists()) {
+                throw ValidationException::withMessages(['horarios' => 'Esta política tiene asignaciones. Cambia sus vínculos mediante la operación de reasignación para conservar la continuidad.']);
+            }
+            if (!$p || $cambiaHorarios) {
+                $validos = $db->table('checador_horario_plantillas')->where('id_portal', $portal)->where('id_cliente', $cliente)->where('activo', 1)->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get(['id']);
+                if ($validos->count() !== count($ids)) throw ValidationException::withMessages(['horarios' => 'Selecciona horarios activos de esta sucursal.']);
+            }
+            if ((!$p || $p->nombre !== $nombre) && (clone $base)->where('nombre', $nombre)->when($id !== null, fn ($q) => $q->where('id', '!=', $id))->exists()) {
+                throw ValidationException::withMessages(['nombre' => 'Ya existe una política con este nombre.']);
+            }
+            $snapshot = fn ($policy, $horarios) => ['nombre' => $policy->nombre, 'descripcion' => $policy->descripcion, 'horarios' => $horarios->map(fn ($h) => ['id' => (int) $h->id, 'obligatorio' => (bool) $h->pivot->obligatorio])->values()->all()];
+            $antes = $p ? $snapshot($p, $anteriores) : null;
+            if (!$p) {
+                // Valores técnicos restrictivos de las columnas existentes. No crear métodos ni aprobadores.
+                $p = ChecadorChecadaPlantilla::create(['id_portal' => $portal, 'id_cliente' => $cliente, 'nombre' => $nombre, 'descripcion' => $descripcion, 'regla_fuera_ubicacion' => 'bloquear', 'requiere_ubicacion' => true, 'requiere_dispositivo' => true, 'permite_offline' => false, 'permite_manual_admin' => false, 'activo' => 1]);
+            } else {
+                $p->fill(['nombre' => $nombre, 'descripcion' => $descripcion]);
+                if ($p->isDirty()) $p->save();
+            }
+            if ($cambiaHorarios) {
+                // Mantener los pivotes existentes y su configuración; no recrear filas retenidas.
+                $rel = $db->table('checador_checada_plantilla_horarios')->where('id_plantilla', $p->id);
+                $todos = (clone $rel)->lockForUpdate()->get()->keyBy('id_horario_plantilla');
+                $quitar = array_diff($prevIds, $ids);
+                if ($quitar) (clone $rel)->whereIn('id_horario_plantilla', $quitar)->update(['activo' => 0, 'updated_at' => now()]);
+                foreach (array_diff($ids, $prevIds) as $h) {
+                    if ($todos->has($h)) (clone $rel)->where('id_horario_plantilla', $h)->update(['activo' => 1, 'updated_at' => now()]);
+                    else $db->table('checador_checada_plantilla_horarios')->insert(['id_plantilla' => $p->id, 'id_horario_plantilla' => $h, 'obligatorio' => 1, 'activo' => 1, 'created_at' => now(), 'updated_at' => now()]);
+                }
+            }
+            $horarios = $p->horarios()->where('checador_horario_plantillas.id_portal', $portal)->where('checador_horario_plantillas.id_cliente', $cliente)->orderBy('checador_horario_plantillas.id')->get();
+            $despues = $snapshot($p, $horarios);
+            if ($antes !== $despues) $this->auditoria->registrarObligatorio([
+                'id_portal' => $portal, 'id_cliente' => $cliente, 'actor_tipo' => 'administrador', 'actor_id' => (int) $admin->id,
+                'actor_nombre' => $this->administratorName($admin), 'modulo' => 'comunicacion', 'entidad_tipo' => 'plantilla_checada', 'entidad_id' => (int) $p->id,
+                'accion' => $id === null ? 'crear' : 'actualizar_datos_compartidos', 'resultado' => 'exitoso', 'descripcion' => 'Configuración laboral compartida guardada.', 'datos_anteriores' => $antes, 'datos_nuevos' => $despues,
+            ], $request);
+            return response()->json(['ok' => true, 'data' => ['id' => (int) $p->id]], $id === null ? 201 : 200);
+        });
+    }
+
+    private function tokenCompartido(ChecadorChecadaPlantilla $p, $horarios): string
+    {
+        return hash_hmac('sha256', json_encode([(int) $p->id, $p->nombre, $p->descripcion, (bool) $p->activo,
+            $horarios->map(fn ($h) => [(int) $h->id, (bool) $h->pivot->obligatorio, (bool) $h->activo])->values()->all()], JSON_THROW_ON_ERROR), (string) config('app.key'));
+    }
+
     public function store(Request $request)
     {
         $data = $request->validate([
@@ -103,6 +233,7 @@ class ChecadorChecadaPlantillaController extends Controller
             $idCliente
         );
         $plantilla = DB::connection('portal_main')->transaction(function () use ($data) {
+            if (!DB::connection('portal_main')->table('cliente')->where('id_portal', $data['id_portal'])->where('id', $data['id_cliente'])->lockForUpdate()->first(['id'])) throw new AuthorizationException('Sucursal no disponible.');
             $plantilla = ChecadorChecadaPlantilla::create([
                 'id_portal'             => $data['id_portal'],
                 'id_cliente'            => $data['id_cliente'],
@@ -435,6 +566,7 @@ class ChecadorChecadaPlantillaController extends Controller
             ->toArray();
 
         DB::connection('portal_main')->transaction(function () use ($plantilla, $data) {
+            if (!DB::connection('portal_main')->table('cliente')->where('id_portal', $data['id_portal'])->where('id', $data['id_cliente'])->lockForUpdate()->first(['id'])) throw new AuthorizationException('Sucursal no disponible.');
             $plantilla->update([
                 'nombre'                => $data['nombre'],
                 'descripcion'           => $data['descripcion'] ?? null,

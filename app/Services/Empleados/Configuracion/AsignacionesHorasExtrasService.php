@@ -160,6 +160,30 @@ class AsignacionesHorasExtrasService
         return $this->resolverEnFecha($ctx['portal'], $ctx['client'], $id, $data['fecha']);
     }
 
+    /** Asistencia consolidada: no heredar una asignación independiente si existe política laboral. */
+    public function resolverDesdeAsistencia(int $portal, int $client, int $id, string $day, bool $bloquear = false): array
+    {
+        $db = DB::connection('portal_main');
+        $q = $db->table('checador_asignaciones')->where('id_portal',$portal)->where('id_cliente',$client)
+            ->where('id_empleado',$id)->where('activa',1)->where('fecha_inicio','<=',$day)
+            ->where(fn($q)=>$q->whereNull('fecha_fin')->orWhere('fecha_fin','>=',$day))
+            ->orderByDesc('prioridad')->orderByDesc('id');
+        $rows = ($bloquear ? $q->sharedLock() : $q)->limit(2)->get();
+        if ($rows->isEmpty()) return $this->resolverEnFecha($portal,$client,$id,$day,$bloquear);
+        $a = $rows->first();
+        $base = ['individual'=>$a,'sucursal'=>null,'politica'=>null,'origen'=>'politica_asistencia','conflicto'=>false];
+        // No elegir por ID entre dos políticas/horarios de igual prioridad.
+        if ($rows->count()>1 && (int)$rows[1]->prioridad===(int)$a->prioridad) return array_replace($base,['conflicto'=>true]);
+        $p = $db->table('checador_checada_plantillas')->where('id',$a->id_plantilla_checada)
+            ->where('id_portal',$portal)->where('id_cliente',$client)->where('activo',1);
+        $plantilla = ($bloquear ? $p->sharedLock() : $p)->first(['codigo_politica_horas_extras']);
+        if (!$plantilla) return array_replace($base,['conflicto'=>true]);
+        if ($plantilla->codigo_politica_horas_extras===null) return $base;
+        $policy=$this->politicaEnFecha(['portal'=>$portal,'client'=>$client],$plantilla->codigo_politica_horas_extras,$day,$bloquear);
+        if (!$this->compatible($policy)) return array_replace($base,['conflicto'=>true]);
+        return array_replace($base,['politica'=>$policy]);
+    }
+
     /** Uso interno: el llamador debe haber validado el alcance del empleado.
      *  Con bloqueo, debe ejecutarse dentro de una transaccion portal_main.
      */

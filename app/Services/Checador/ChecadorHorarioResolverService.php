@@ -17,7 +17,7 @@ class ChecadorHorarioResolverService
         Carbon $fecha
     ): array {
 
-        $asignacion = $this->obtenerAsignacionActiva(
+        $asignacion = $this->asignacionEnFecha(
             $idPortal,
             $idCliente,
             $idEmpleado,
@@ -58,7 +58,7 @@ class ChecadorHorarioResolverService
         ];
     }
 
-    private function obtenerAsignacionActiva(
+    public function asignacionEnFecha(
         int $idPortal,
         int $idCliente,
         int $idEmpleado,
@@ -75,7 +75,42 @@ class ChecadorHorarioResolverService
                     ->orWhereDate('fecha_fin', '>=', $fecha->toDateString());
             })
             ->orderByDesc('prioridad')
+            ->orderByDesc('id')
             ->first();
+    }
+
+    /** Selecciona la vigencia usando la fecha local de cada horario, no la del navegador. */
+    public function asignacionVigenteAhora(int $idPortal, int $idCliente, int $idEmpleado)
+    {
+        $instante = Carbon::now('UTC');
+        $min = $instante->copy()->subDay()->toDateString();
+        $max = $instante->copy()->addDay()->toDateString();
+        $candidatos = DB::connection('portal_main')->table('checador_asignaciones as a')
+            ->leftJoin('checador_horario_plantillas as h', function ($join) {
+                $join->on('h.id', '=', 'a.id_plantilla_horario')
+                    ->on('h.id_portal', '=', 'a.id_portal')->on('h.id_cliente', '=', 'a.id_cliente');
+            })
+            ->where('a.id_portal', $idPortal)->where('a.id_cliente', $idCliente)
+            ->where('a.id_empleado', $idEmpleado)->where('a.activa', 1)
+            ->where('a.fecha_inicio', '<=', $max)
+            ->where(fn ($q) => $q->whereNull('a.fecha_fin')->orWhere('a.fecha_fin', '>=', $min))
+            ->orderByDesc('a.prioridad')->orderByDesc('a.id')
+            ->get(['a.*', 'h.timezone as zona_operativa']);
+        foreach ($candidatos as $a) {
+            try {
+                $fecha = $instante->copy()->setTimezone($a->zona_operativa ?: config('app.timezone', 'UTC'))->toDateString();
+            } catch (\Exception $e) {
+                // No omitir la asignación por una zona inválida: conservar el comportamiento
+                // de los consumidores, que deben informar su configuración incorrecta.
+                $fecha = $instante->copy()->setTimezone(config('app.timezone', 'UTC'))->toDateString();
+            }
+            if ($a->fecha_inicio !== null && substr((string)$a->fecha_inicio, 0, 10) <= $fecha
+                && ($a->fecha_fin === null || substr((string)$a->fecha_fin, 0, 10) >= $fecha)) {
+                unset($a->zona_operativa);
+                return $a;
+            }
+        }
+        return null;
     }
 
     private function obtenerHorarioDelDia(

@@ -814,6 +814,23 @@ Route::middleware(['api'])->group(function () {
             Route::get('/horarios/{id}/impacto',
                 [\App\Http\Controllers\Comunicacion\HorariosCompartidosController::class, 'impacto'])
                 ->whereNumber('id')->middleware('admin.permission:comunicacion.politicas_asistencia.ver');
+            Route::get('/compartidas/catalogo', [ChecadorChecadaPlantillaController::class, 'indexCompartidas'])
+                ->middleware('admin.permission:comunicacion.politicas_asistencia.ver');
+            Route::post('/compartidas/catalogo', [ChecadorChecadaPlantillaController::class, 'guardarCompartida'])
+                ->middleware(['admin.permission:comunicacion.politicas_asistencia.ver', 'admin.permission:comunicacion.politicas_asistencia.crear']);
+            Route::put('/compartidas/catalogo/{id}', [ChecadorChecadaPlantillaController::class, 'guardarCompartida'])
+                ->whereNumber('id')->middleware([
+                    'admin.permission:comunicacion.politicas_asistencia.ver',
+                    'admin.permission:comunicacion.politicas_asistencia.editar',
+                ]);
+            Route::get('/compartidas/catalogo/{id}/candidatos', [ChecadorAsignacionController::class, 'candidatosCompartidos'])
+                ->whereNumber('id')->middleware(['admin.permission:comunicacion.politicas_asistencia.ver','admin.permission:comunicacion.politicas_asistencia.editar']);
+            Route::post('/compartidas/catalogo/{id}/asignaciones', [ChecadorAsignacionController::class, 'asignarCompartida'])
+                ->whereNumber('id')->middleware(['admin.permission:comunicacion.politicas_asistencia.ver','admin.permission:comunicacion.politicas_asistencia.editar']);
+            Route::get('/compartidas/catalogo/{id}/reglas', [\App\Http\Controllers\Comunicacion\ReglasCompartidasController::class, 'show'])
+                ->whereNumber('id')->middleware('admin.permission:comunicacion.politicas_asistencia.ver');
+            Route::put('/compartidas/catalogo/{id}/reglas', [\App\Http\Controllers\Comunicacion\ReglasCompartidasController::class, 'update'])
+                ->whereNumber('id')->middleware(['admin.permission:comunicacion.politicas_asistencia.ver','admin.permission:comunicacion.politicas_asistencia.editar']);
             Route::put('/horarios/{id}',
                 [\App\Http\Controllers\Comunicacion\HorariosCompartidosController::class, 'update'])
                 ->whereNumber('id')->middleware([
@@ -2209,6 +2226,16 @@ Route::prefix('checador')->group(function () {
         ])->middleware(
             'admin.permission:comunicacion360.checador.plantillas.cambiar_estado'
         );
+
+        Route::get('/plantillas-checada/{id}/reglas', [\App\Http\Controllers\Comunicacion\ReglasCompartidasController::class, 'show'])
+            ->whereNumber('id')->middleware('admin.permission:comunicacion360.checador.plantillas.ver');
+        Route::put('/plantillas-checada/{id}/reglas', [\App\Http\Controllers\Comunicacion\ReglasCompartidasController::class, 'update'])
+            ->whereNumber('id')->middleware(['admin.permission:comunicacion360.checador.plantillas.ver','admin.permission:comunicacion360.checador.plantillas.editar']);
+
+        Route::get('/plantillas-checada/{id}/candidatos-compartidos', [ChecadorAsignacionController::class, 'candidatos360'])
+            ->whereNumber('id')->middleware('admin.permission:comunicacion360.checador.plantillas.asignar')->name('asistencia.compartida.360.candidatos');
+        Route::post('/plantillas-checada/{id}/asignaciones-compartidas', [ChecadorAsignacionController::class, 'asignar360'])
+            ->whereNumber('id')->middleware('admin.permission:comunicacion360.checador.plantillas.asignar')->name('asistencia.compartida.360.asignar');
 
         // Asignaciones de plantillas a empleados
         Route::get('/plantillas-checada/{id}/asignaciones', [
