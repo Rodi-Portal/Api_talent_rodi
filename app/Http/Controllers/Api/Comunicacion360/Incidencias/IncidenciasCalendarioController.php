@@ -2,6 +2,9 @@
 namespace App\Http\Controllers\Api\Comunicacion360\Incidencias;
 
 use App\Http\Controllers\Controller;
+use App\Models\Auth\AdministradorAuth;
+use App\Services\Auth\AdminClientScopeService;
+use App\Services\Asistencia\DetalleHorasExtraLectura;
 use App\Services\Documents\EmployeeDocumentPathService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -13,7 +16,8 @@ class IncidenciasCalendarioController extends Controller
     private const DOCUMENT_CATEGORY = '_incidencias';
 
     public function __construct(
-        private readonly EmployeeDocumentPathService $documentPaths
+        private readonly EmployeeDocumentPathService $documentPaths,
+        private readonly AdminClientScopeService $clientScope
     ) {
     }
     public function index(Request $request)
@@ -53,6 +57,18 @@ class IncidenciasCalendarioController extends Controller
 
         $idPortal = (int) $datos['id_portal'];
         $contexto = $datos['contexto'];
+        $admin = $request->user();
+        abort_unless($admin instanceof AdministradorAuth && (int) $admin->id_portal === $idPortal, 403);
+        if ($contexto === 'sucursal') {
+            $clientId = (int) $datos['id_sucursal'];
+        } else {
+            $employee = DB::connection('portal_main')->table('empleados')
+                ->where('id', (int) $datos['id_empleado'])->where('id_portal', $idPortal)
+                ->where('status', 1)->where('eliminado', 0)->first(['id_cliente']);
+            abort_unless($employee && (int) $employee->id_cliente > 0, 403);
+            $clientId = (int) $employee->id_cliente;
+        }
+        abort_unless(in_array($clientId, array_map('intval', $this->clientScope->authorizeRequestedClients($admin, [$clientId])), true), 403);
 
         $consulta = DB::connection('portal_main')
             ->table('calendario_eventos as ce')
@@ -66,6 +82,8 @@ class IncidenciasCalendarioController extends Controller
             ->select([
                 'ce.id',
                 'ce.id_usuario',
+                'ce.id_portal as evento_portal',
+                'ce.id_cliente as evento_cliente',
                 'ce.id_empleado',
                 'e.id_portal AS id_portal',
                 'e.id_cliente AS id_cliente',
@@ -96,6 +114,13 @@ class IncidenciasCalendarioController extends Controller
             ])
 
             ->where('ce.eliminado', 0)
+            ->where('e.id_cliente', $clientId)
+            ->where(function ($query) use ($idPortal) {
+                $query->where('ce.id_portal', $idPortal)->orWhereNull('ce.id_portal')->orWhere('ce.id_portal', 0);
+            })
+            ->where(function ($query) use ($clientId) {
+                $query->where('ce.id_cliente', $clientId)->orWhereNull('ce.id_cliente')->orWhere('ce.id_cliente', 0);
+            })
             ->whereDate('ce.inicio', '<=', $datos['fecha_fin'])
             ->whereDate('ce.fin', '>=', $datos['fecha_inicio'])
             ->where(function ($query) use ($idPortal) {
@@ -121,8 +146,15 @@ class IncidenciasCalendarioController extends Controller
         $eventos = $consulta
             ->orderBy('ce.inicio')
             ->orderBy('ce.id')
-            ->get()
-            ->map(function ($evento) {
+            ->get();
+
+        // Los detalles se consultan solo para eventos de horas extra con alcance explicito.
+        // Los eventos legacy sin tenant conservan su visualizacion, pero no exponen detalles ambiguos.
+        $extraIds = $eventos->filter(fn ($evento) => (int) $evento->id_tipo === 9
+            && (int) $evento->evento_portal === $idPortal
+            && (int) $evento->evento_cliente === $clientId)->pluck('id');
+        $extraDetails = DetalleHorasExtraLectura::porEventos($extraIds);
+        $eventos = $eventos->map(function ($evento) use ($extraDetails) {
                 $nombreCompleto = trim(
                     implode(' ', array_filter([
                         $evento->empleado_nombre,
@@ -153,6 +185,7 @@ class IncidenciasCalendarioController extends Controller
                         ? (int) $evento->dias_evento
                         : null,
 
+                    'detalle_horas_extra'  => $extraDetails[$evento->id] ?? null,
                     'descripcion'          => $evento->descripcion,
                     'archivo'              => $evento->archivo,
 
@@ -213,12 +246,20 @@ class IncidenciasCalendarioController extends Controller
         ]);
 
         $idPortal = (int) $datos['id_portal'];
+        $admin = $request->user();
+        abort_unless($admin instanceof AdministradorAuth && (int) $admin->id_portal === $idPortal, 403);
         $modo     = $datos['modo'] ?? 'ver';
         $evento   = DB::connection('portal_main')
             ->table('calendario_eventos as ce')
             ->join('empleados as e', 'e.id', '=', 'ce.id_empleado')
             ->where('ce.id', $id)
             ->where('e.id_portal', $idPortal)
+            ->where(function ($query) use ($idPortal) {
+                $query->where('ce.id_portal', $idPortal)->orWhereNull('ce.id_portal')->orWhere('ce.id_portal', 0);
+            })
+            ->where(function ($query) {
+                $query->whereColumn('ce.id_cliente', 'e.id_cliente')->orWhereNull('ce.id_cliente')->orWhere('ce.id_cliente', 0);
+            })
             ->where('e.status', 1)
             ->where('e.eliminado', 0)
             ->where('ce.eliminado', 0)
@@ -235,6 +276,9 @@ class IncidenciasCalendarioController extends Controller
                 'message' => 'Incidencia no encontrada.',
             ], 404);
         }
+
+        abort_unless((int) $evento->id_cliente > 0, 403);
+        abort_unless(in_array((int) $evento->id_cliente, array_map('intval', $this->clientScope->authorizeRequestedClients($admin, [(int) $evento->id_cliente])), true), 403);
 
         if (empty($evento->archivo)) {
             return response()->json([
