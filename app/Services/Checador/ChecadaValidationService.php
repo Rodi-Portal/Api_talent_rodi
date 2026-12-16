@@ -77,7 +77,14 @@ class ChecadaValidationService
             'distancia_metros' => null,
         ];
 
-        if (
+        $esGpsLibre = ($data['origen'] ?? 'geoloc') === 'geoloc'
+            && in_array($data['metodo'] ?? 'gps', ['gps','libre'], true);
+        if ($esGpsLibre) {
+            $validacionUbicacion = app(GeocercaRegistroService::class)->resolver($asignacion, $data);
+            if (!$validacionUbicacion['ok']) {
+                return array_merge($validacionUbicacion, ['id_asignacion'=>$asignacion->id]);
+            }
+        } elseif (
             ($data['origen'] ?? 'geoloc') === 'geoloc'
             && $this->plantillaRequiereGps($asignacion)
             && ! empty($data['latitud'])
@@ -112,11 +119,26 @@ class ChecadaValidationService
                 ]);
             }
         }
+        $ventana = null;
+        if (($data['origen'] ?? 'geoloc') === 'geoloc' && ($data['clase'] ?? 'work') === 'work') {
+            $primera = in_array($validacionHorario['code'] ?? null, ['checkin_within_allowed_time','late_checkin_registered'], true);
+            $ventana = ReglasLaboralesService::evaluar(app(ReglasLaboralesService::class)->ventanas($asignacion), $horario, $fechaJornada, $now, $data['tipo'] ?? 'in', 'work', $primera);
+            // Una restriccion activa impide el movimiento ordinario, incluso GPS/libre/QR.
+            // Los importadores conservan evidencia y no pasan por esta ruta de MiPortal.
+            $rechazoVentana = ReglasLaboralesService::rechazo($ventana, (int) $asignacion->id);
+            if ($rechazoVentana !== null) {
+                return $rechazoVentana;
+            }
+        }
         return [
             'ok'                 => true,
             'id_asignacion'      => $asignacion->id,
-            'estatus_validacion' => $validacionHorario['estatus_validacion'],
-            'motivo'             => $validacionHorario['motivo'],
+            'estatus_validacion' => ($ventana || ($esGpsLibre && ($validacionUbicacion['estatus_validacion'] ?? null) === 'advertida')) ? 'advertida' : $validacionHorario['estatus_validacion'],
+            'metodo_efectivo' => $validacionUbicacion['metodo_efectivo'] ?? null,
+            'geocerca' => $validacionUbicacion['geocerca'] ?? null,
+            'aviso_geocerca' => $validacionUbicacion['aviso_geocerca'] ?? null,
+            'excepcion_ventana'  => $ventana,
+            'motivo'             => $ventana['codigo'] ?? $validacionHorario['motivo'],
             'minutos_diferencia' => $validacionHorario['minutos_diferencia'] ?? null,
             'horario'            => $horario,
             'asignacion'         => $asignacion,
@@ -135,18 +157,7 @@ class ChecadaValidationService
         int $idEmpleado,
         Carbon $fecha
     ) {
-        return DB::connection('portal_main')->table('checador_asignaciones')
-            ->where('id_portal', $idPortal)
-            ->where('id_cliente', $idCliente)
-            ->where('id_empleado', $idEmpleado)
-            ->where('activa', 1)
-            ->whereDate('fecha_inicio', '<=', $fecha->toDateString())
-            ->where(function ($q) use ($fecha) {
-                $q->whereNull('fecha_fin')
-                    ->orWhereDate('fecha_fin', '>=', $fecha->toDateString());
-            })
-            ->orderByDesc('prioridad')
-            ->first();
+        return app(ChecadorHorarioResolverService::class)->asignacionEnFecha($idPortal, $idCliente, $idEmpleado, $fecha);
     }
 
     private function obtenerHorarioDelDia(int $idPlantillaHorario, Carbon $fecha)
@@ -486,6 +497,11 @@ class ChecadaValidationService
                 ];
             }
 
+            if ($metodos->firstWhere('clave', 'foto') && ($data['clase'] ?? 'work') === 'work'
+                && empty($data['foto_path']) && empty($data['foto_base64'])) {
+                return ['ok'=>false,'estatus_validacion'=>'rechazada','code'=>'photo_required','motivo'=>'photo_required'];
+            }
+
             return [
                 'ok'                 => true,
                 'estatus_validacion' => 'advertida',
@@ -509,7 +525,7 @@ class ChecadaValidationService
         if ((int) $metodo->requiere_gps === 1) {
             $permiteLibre = in_array('libre', $metodosPermitidos, true);
 
-            if ((empty($data['latitud']) || empty($data['longitud'])) && ! $permiteLibre) {
+            if (($metodoClave === 'gps' ? !GeocercaRegistroService::coordenadasValidas($data['latitud'] ?? null, $data['longitud'] ?? null) : (empty($data['latitud']) || empty($data['longitud']))) && ! $permiteLibre) {
                 return [
                     'ok'                 => false,
                     'estatus_validacion' => 'rechazada',
@@ -520,7 +536,7 @@ class ChecadaValidationService
                 ];
             }
 
-            if ((empty($data['latitud']) || empty($data['longitud'])) && $permiteLibre) {
+            if (($metodoClave === 'gps' ? !GeocercaRegistroService::coordenadasValidas($data['latitud'] ?? null, $data['longitud'] ?? null) : (empty($data['latitud']) || empty($data['longitud']))) && $permiteLibre) {
                 return [
                     'ok'                 => true,
                     'estatus_validacion' => 'advertida',

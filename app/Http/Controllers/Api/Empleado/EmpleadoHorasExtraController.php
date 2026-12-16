@@ -32,7 +32,14 @@ class EmpleadoHorasExtraController extends Controller
                     ->where('pa.id_empleado_aprobador', (int) $aprobador->id)
                     ->where('pa.activo', 1);
             })
-            ->join('empleados as e', 'e.id', '=', 'a.id_empleado')
+            ->join('empleados as e', function ($join) {
+                $join->on('e.id', '=', 'a.id_empleado')->on('e.id_portal', '=', 'a.id_portal')->on('e.id_cliente', '=', 'a.id_cliente');
+            })
+            ->join('checador_checada_plantillas as p', function ($join) {
+                $join->on('p.id', '=', 'a.id_plantilla_checada')->on('p.id_portal', '=', 'a.id_portal')->on('p.id_cliente', '=', 'a.id_cliente');
+            })
+            ->where('a.id_portal', (int) $aprobador->id_portal)->where('p.activo', 1)->where('e.status', 1)
+            ->where(fn ($q) => $q->whereNull('e.eliminado')->orWhere('e.eliminado', 0))
             ->where('a.activa', 1)
             ->where(function ($query) {
                 $query->whereNull('a.fecha_fin')
@@ -42,6 +49,16 @@ class EmpleadoHorasExtraController extends Controller
             ->where(function ($query) {
                 $query->whereNull('e.eliminado')
                     ->orWhere('e.eliminado', 0);
+            })
+            ->whereNotExists(function ($q) {
+                $dia = now()->toDateString();
+                $q->selectRaw('1')->from('checador_asignaciones as superior')
+                    ->whereColumn('superior.id_portal', 'a.id_portal')->whereColumn('superior.id_cliente', 'a.id_cliente')
+                    ->whereColumn('superior.id_empleado', 'a.id_empleado')->where('superior.activa', 1)
+                    ->where('superior.fecha_inicio', '<=', $dia)
+                    ->where(fn ($w) => $w->whereNull('superior.fecha_fin')->orWhere('superior.fecha_fin', '>=', $dia))
+                    ->where(fn ($w) => $w->whereColumn('superior.prioridad', '>', 'a.prioridad')
+                        ->orWhere(fn ($t) => $t->whereColumn('superior.prioridad', 'a.prioridad')->whereColumn('superior.id', '>', 'a.id')));
             })
             ->select([
                 'e.id',
@@ -130,13 +147,29 @@ class EmpleadoHorasExtraController extends Controller
                     ->where('pa.id_empleado_aprobador', (int) $aprobador->id)
                     ->where('pa.activo', 1);
             })
-            ->join('empleados as e', 'e.id', '=', 'a.id_empleado')
+            ->join('empleados as e', function ($join) {
+                $join->on('e.id', '=', 'a.id_empleado')->on('e.id_portal', '=', 'a.id_portal')->on('e.id_cliente', '=', 'a.id_cliente');
+            })
+            ->join('checador_checada_plantillas as p', function ($join) {
+                $join->on('p.id', '=', 'a.id_plantilla_checada')->on('p.id_portal', '=', 'a.id_portal')->on('p.id_cliente', '=', 'a.id_cliente');
+            })
+            ->where('a.id_portal', (int) $aprobador->id_portal)->where('p.activo', 1)->where('e.status', 1)
+            ->where(fn ($q) => $q->whereNull('e.eliminado')->orWhere('e.eliminado', 0))
             ->where('a.activa', 1)
             ->where('e.id', (int) $data['id_empleado'])
             ->whereDate('a.fecha_inicio', '<=', $data['fecha'])
             ->where(function ($query) use ($data) {
                 $query->whereNull('a.fecha_fin')
                     ->orWhereDate('a.fecha_fin', '>=', $data['fecha']);
+            })
+            ->whereNotExists(function ($q) use ($data) {
+                $q->selectRaw('1')->from('checador_asignaciones as superior')
+                    ->whereColumn('superior.id_portal', 'a.id_portal')->whereColumn('superior.id_cliente', 'a.id_cliente')
+                    ->whereColumn('superior.id_empleado', 'a.id_empleado')->where('superior.activa', 1)
+                    ->where('superior.fecha_inicio', '<=', $data['fecha'])
+                    ->where(fn ($w) => $w->whereNull('superior.fecha_fin')->orWhere('superior.fecha_fin', '>=', $data['fecha']))
+                    ->where(fn ($w) => $w->whereColumn('superior.prioridad', '>', 'a.prioridad')
+                        ->orWhere(fn ($t) => $t->whereColumn('superior.prioridad', 'a.prioridad')->whereColumn('superior.id', '>', 'a.id')));
             })
             ->select([
                 'e.id',

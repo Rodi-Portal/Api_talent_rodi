@@ -883,27 +883,18 @@ class CalendarioController extends Controller
                         continue;
                     }
 
-                    $diasDescanso = $this->obtenerDiasDescansoEfectivos(
-                        $id_portal,
-                        (int) $ctx->id_cliente,
-                        $idEmpleado,
-                        $ctx->dias_descanso
-                    );
-
-                    $festivosNoLaborados = $this->obtenerFestivosNoLaborados(
-                        $id_portal,
-                        (int) $ctx->id_cliente,
-                        $idEmpleado,
-                        $inicio,
-                        $fin
-                    );
-
-                    $diasValidos = $this->expandirDiasLaborablesVacaciones(
-                        $inicio,
-                        $fin,
-                        $diasDescanso,
-                        $festivosNoLaborados
-                    );
+                    $calendario = app(\App\Services\Asistencia\CalendarioLaboralCompartido::class);
+                    $dias = $calendario->resolver($id_portal, (int)$ctx->id_cliente, $idEmpleado, $inicio, $fin);
+                    // Transicion: conservar reglas previas solo donde no existe horario asignado.
+                    $legacy = null;
+                    $diasValidos = $calendario::seleccionar($dias, function ($fecha) use (&$legacy, $id_portal, $ctx, $idEmpleado, $inicio, $fin) {
+                        if ($legacy === null) {
+                            $descansos = $this->obtenerDiasDescansoEfectivos($id_portal, (int)$ctx->id_cliente, $idEmpleado, $ctx->dias_descanso);
+                            $festivos = $this->obtenerFestivosNoLaborados($id_portal, (int)$ctx->id_cliente, $idEmpleado, $inicio, $fin);
+                            $legacy = [array_fill_keys($this->expandirDiasLaborablesVacaciones($inicio,$fin,$descansos,[]),true),array_fill_keys($festivos,true)];
+                        }
+                        return ['laborable'=>isset($legacy[0][$fecha]),'festivo_laborado'=>isset($legacy[1][$fecha])?false:null];
+                    });
 
                     if (empty($diasValidos)) {
                         $eventosDuplicados[] = [

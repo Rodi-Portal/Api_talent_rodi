@@ -45,19 +45,14 @@ class ChecadorEventosController extends Controller
 
         $data = $validator->validated();
 
-        $employee = DB::connection('portal_main')
-            ->table('empleados')
-            ->where('id', $id)
-            ->where('id_portal', $data['id_portal'])
-            ->where('id_cliente', $data['id_cliente'])
-            ->first();
-
-        if (! $employee) {
-            return response()->json([
-                'ok'      => false,
-                'message' => 'Empleado no encontrado para el portal y cliente enviados.',
-            ], 404);
+        $administrator = $this->administrator($request);
+        $employee = $this->authorizedEmployee($administrator, $id);
+        if ((int)$data['id_portal'] !== (int)$administrator->id_portal
+            || (int)$data['id_cliente'] !== (int)$employee->id_cliente) {
+            throw new AuthorizationException('El colaborador no pertenece al alcance solicitado.');
         }
+        // La identidad de la autorizacion siempre procede de la sesion autenticada.
+        $data['id_usuario'] = (int)$administrator->id;
 
         try {
             $data['registrado_por']   = 'admin';
@@ -109,12 +104,21 @@ class ChecadorEventosController extends Controller
 
         $data = $validator->validated();
 
+        $administrator = $this->administrator($request);
+        if ((int)$data['id_portal'] !== (int)$administrator->id_portal) {
+            throw new AuthorizationException('El portal no pertenece al administrador autenticado.');
+        }
+        $this->clientScope->authorizeRequestedClients($administrator, [(int)$data['id_cliente']]);
         $resultados = [];
 
-        foreach ($data['empleados'] as $empleadoId) {
+        foreach (array_unique($data['empleados']) as $empleadoId) {
             $fakeRequest = new Request(collect($data)->except('empleados')->toArray());
-
-            $response = $this->registrarHorasExtra($fakeRequest, (int) $empleadoId);
+            $fakeRequest->setUserResolver(fn() => $administrator);
+            try {
+                $response = $this->registrarHorasExtra($fakeRequest, (int) $empleadoId);
+            } catch (AuthorizationException $e) {
+                $response = response()->json(['ok'=>false, 'message'=>'Colaborador fuera del alcance autorizado.'], 403);
+            }
             $payload  = $response->getData(true);
 
             $resultados[] = [

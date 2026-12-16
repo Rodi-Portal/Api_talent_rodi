@@ -5,6 +5,8 @@ use App\Http\Controllers\Controller;
 use App\Models\CalendarioEvento;
 use App\Models\Empleado;
 use App\Services\Documents\EmployeeDocumentPathService;
+use App\Services\Checador\ChecadorHorarioResolverService;
+use Illuminate\Validation\ValidationException;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -40,13 +42,64 @@ class EmpleadoIncidenciasController extends Controller
             'tipo_evento_id' => 'required|integer|exists:portal_main.eventos_option,id',
             'fechaInicio'    => 'required|date|after_or_equal:today',
             'fechaFin'       => 'required|date|after_or_equal:fechaInicio',
-            'comentario'     => 'nullable|string',
+            'comentario'     => 'nullable|string|max:1000',
+            'hora_inicio'    => 'required_if:tipo_evento_id,9|nullable|date_format:H:i',
+            'hora_fin'       => 'required_if:tipo_evento_id,9|nullable|date_format:H:i',
 
             'evidencia'      => 'nullable|file|mimes:pdf,jpg,jpeg,png|max:10240',
         ]);
 
+        $writtenFile = null;
         DB::connection($conn)->beginTransaction();
         try {
+            $activo = DB::connection($conn)->table('empleados')->where('id', (int)$employee->id)
+                ->where('id_portal', (int)$employee->id_portal)->where('id_cliente', (int)$employee->id_cliente)
+                ->where('status',1)->where(fn($q)=>$q->whereNull('eliminado')->orWhere('eliminado',0))->lockForUpdate()->first(['id']);
+            if (!$activo) throw ValidationException::withMessages(['tipo_evento_id'=>'El colaborador no esta activo.']);
+
+            // Resolver la politica de la fecha solicitada antes de escribir archivos o eventos.
+            $asignacion = $this->asignacionSolicitud($employee, $data['fechaInicio'], $data['fechaFin']);
+            $tipoAutorizado = DB::connection($conn)->table('eventos_option')
+                ->where('id', (int) $data['tipo_evento_id'])
+                ->where(fn ($q) => $q->whereNull('id_portal')->orWhere('id_portal', (int) $employee->id_portal))->exists();
+            $aprobadoresPlantilla = DB::connection($conn)->table('checador_checada_plantilla_aprobadores as pa')
+                ->leftJoin('empleados as e', 'e.id', '=', 'pa.id_empleado_aprobador')
+                ->where('pa.id_plantilla', (int) $asignacion->id_plantilla_checada)
+                ->where('pa.tipo_evento_id', (int) $data['tipo_evento_id'])->where('pa.activo', 1)
+                ->orderBy('pa.nivel')->get(['pa.*', 'e.id_portal as aprobador_portal', 'e.status as aprobador_status', 'e.eliminado as aprobador_eliminado']);
+            // No suprimir un aprobador inactivo: eso podria reducir los niveles requeridos.
+            if (!$tipoAutorizado || $aprobadoresPlantilla->isEmpty() || $aprobadoresPlantilla->contains(fn ($a) =>
+                (int)$a->aprobador_portal !== (int)$employee->id_portal || (int)$a->aprobador_status !== 1 || (int)$a->aprobador_eliminado !== 0)) {
+                throw ValidationException::withMessages(['tipo_evento_id' => 'No hay aprobadores activos para este tipo de evento en la politica vigente.']);
+            }
+
+            $extra = (int)$data['tipo_evento_id'] === 9;
+            $resultadoExtra = null; $bloques = [];
+            if ($extra) {
+                if (Carbon::parse($data['fechaInicio'])->toDateString() !== Carbon::parse($data['fechaFin'])->toDateString()) {
+                    throw ValidationException::withMessages(['fechaFin'=>'Las horas extra requieren una sola fecha. Separa los cruces de medianoche.']);
+                }
+                $fecha = Carbon::parse($data['fechaInicio'])->toDateString();
+                $enMinutos = static fn(string $hora): int => 60*(int)substr($hora,0,2)+(int)substr($hora,3,2);
+                $minutos = $enMinutos($data['hora_fin']) - $enMinutos($data['hora_inicio']);
+                // La duracion es solicitada, no evidencia de checadas ni autorizacion.
+                $resultadoExtra = app(\App\Services\ChecadorHorasExtraService::class)->registrar([
+                    'id_usuario'=>null,'id_portal'=>(int)$employee->id_portal,'id_cliente'=>(int)$employee->id_cliente,
+                    'fecha'=>$fecha,'hora_inicio'=>$data['hora_inicio'],'hora_fin'=>$data['hora_fin'],'minutos_aprobados'=>$minutos,
+                    'modo_aprobacion'=>'flujo_aprobadores','impacta_prenomina'=>true,'descripcion'=>$data['comentario']??null,
+                    'registrado_por'=>'empleado','registrado_desde'=>'miportal','registrado_por_empleado_id'=>(int)$employee->id,
+                    'origen_evento'=>'checador','auto_aprobar_solicitante'=>false,
+                ],$employee);
+            } else {
+                $calendario=app(\App\Services\Asistencia\CalendarioLaboralCompartido::class);
+                $validos=$calendario::seleccionar($calendario->resolver((int)$employee->id_portal,(int)$employee->id_cliente,(int)$employee->id,$data['fechaInicio'],$data['fechaFin']));
+                foreach ($validos as $fecha) {
+                    $last=count($bloques)-1;
+                    if ($last>=0 && Carbon::parse($bloques[$last]['fin'])->addDay()->toDateString()===$fecha) $bloques[$last]['fin']=$fecha;
+                    else $bloques[]=['inicio'=>$fecha,'fin'=>$fecha];
+                }
+                if (!$bloques) throw ValidationException::withMessages(['fechaInicio'=>'Las fechas solicitadas no contienen dias laborables.']);
+            }
 
             /* =========================
                SUBIR EVIDENCIA
@@ -111,6 +164,7 @@ class EmpleadoIncidenciasController extends Controller
                 }
 
                 $file->move($fullPath, $fileName);
+                $writtenFile = $fullPath . DIRECTORY_SEPARATOR . $fileName;
 
                 @chmod(
                     $fullPath . DIRECTORY_SEPARATOR . $fileName,
@@ -119,31 +173,11 @@ class EmpleadoIncidenciasController extends Controller
 
             }
 
-            /* =========================
-            DIAS DE DESCANSO EMPLEADO
-            ========================= */
-
-            $diasDescanso = $this->getDiasDescansoEmpleado($employee);
-
-            /* =========================
-            FESTIVOS
-            ========================= */
-
-            $festivos = []; // de momento vacío hasta definir política de festivos
-
-            /* =========================
-            GENERAR BLOQUES LABORALES
-            ========================= */
-
-            $bloques = $this->generarBloquesLaborales(
-                $data['fechaInicio'],
-                $data['fechaFin'],
-                $diasDescanso,
-                $festivos
-            );
-
-            if (empty($bloques)) {
-                throw new \Exception('Las fechas solicitadas caen completamente en días de descanso.');
+            if ($resultadoExtra !== null) {
+                $eventoId=(int)$resultadoExtra['evento_id'];
+                if ($archivo !== null) DB::connection($conn)->table('calendario_eventos')->where('id',$eventoId)->update(['archivo'=>$archivo]);
+                DB::connection($conn)->commit();
+                return response()->json(['success'=>true,'eventos'=>[$eventoId],'archivo'=>$archivo]);
             }
             /* =========================
                CREAR EVENTO
@@ -163,7 +197,7 @@ class EmpleadoIncidenciasController extends Controller
                     'inicio'              => $bloque['inicio'],
                     'fin'                 => $bloque['fin'],
                     'dias_evento'         => $dias,
-                    'descripcion'         => $data['comentario'],
+                    'descripcion'         => $data['comentario'] ?? null,
                     'archivo'             => $archivo,
                     'id_tipo'             => (int) $data['tipo_evento_id'],
                     'estado_aprobacion'   => 'pendiente',
@@ -183,28 +217,7 @@ class EmpleadoIncidenciasController extends Controller
                REGISTRAR APROBADORES
             ========================= */
 
-            $nivel      = 1;
-            $asignacion = DB::connection($conn)
-                ->table('checador_asignaciones')
-                ->where('id_portal', (int) $employee->id_portal)
-                ->where('id_cliente', (int) $employee->id_cliente)
-                ->where('id_empleado', (int) $employee->id)
-                ->where('activa', 1)
-                ->orderByDesc('prioridad')
-                ->orderByDesc('id')
-                ->first();
-
-            $aprobadoresPlantilla = DB::connection($conn)
-                ->table('checador_checada_plantilla_aprobadores')
-                ->where('id_plantilla', (int) $asignacion->id_plantilla_checada)
-                ->where('tipo_evento_id', (int) $data['tipo_evento_id'])
-                ->where('activo', 1)
-                ->orderBy('nivel')
-                ->get();
-
-            if ($aprobadoresPlantilla->isEmpty()) {
-                throw new \Exception('No hay aprobadores configurados para este tipo de evento.');
-            }foreach ($eventos as $eventoId) {
+            foreach ($eventos as $eventoId) {
 
                 $nivel = 1;
 
@@ -232,13 +245,19 @@ class EmpleadoIncidenciasController extends Controller
                 'archivo' => $archivo,
             ]);
 
-        } catch (\Exception $e) {
-
+        } catch (ValidationException $e) {
             DB::connection($conn)->rollBack();
-            return response()->json([
-                'error'   => true,
-                'message' => $e->getMessage(),
-            ], 500);
+            if ($writtenFile && is_file($writtenFile)) @unlink($writtenFile);
+            throw $e;
+        } catch (\DomainException $e) {
+            DB::connection($conn)->rollBack();
+            if ($writtenFile && is_file($writtenFile)) @unlink($writtenFile);
+            throw ValidationException::withMessages(['tipo_evento_id'=>$e->getMessage()]);
+        } catch (\Throwable $e) {
+            DB::connection($conn)->rollBack();
+            if ($writtenFile && is_file($writtenFile)) @unlink($writtenFile);
+            report($e);
+            return response()->json(['error'=>true,'message'=>'No fue posible registrar la solicitud.'],500);
 
         }
 
@@ -251,15 +270,20 @@ class EmpleadoIncidenciasController extends Controller
         }
         $eventos = CalendarioEvento::with('tipo:id,name,color')
             ->where('id_empleado', $employee->id)
+            ->where('id_portal', (int) $employee->id_portal)
             ->where('eliminado', 0)
             ->orderBy('inicio', 'desc')
             ->get();
 
-        $data = $eventos->map(function ($evento) {
+        $extras = \App\Services\Asistencia\DetalleHorasExtraLectura::porEventos(
+            $eventos->filter(fn ($evento) => (int) $evento->id_tipo === 9)->pluck('id')
+        );
+        $data = $eventos->map(function ($evento) use ($extras) {
 
             return [
                 'id'                  => $evento->id,
                 'tipo_evento_id'      => $evento->id_tipo,
+                'detalle'             => $extras[$evento->id] ?? null,
                 'tipo'                => $evento->tipo?->name,
                 'color'               => $evento->tipo?->color,
                 'fecha'               => $evento->inicio,
@@ -386,6 +410,37 @@ class EmpleadoIncidenciasController extends Controller
         return array_values(array_unique($numeros));
     }
 
+    private function politicaActiva(object $employee, object $asignacion): bool
+    {
+        return DB::connection('portal_main')->table('checador_checada_plantillas')
+            ->where('id', (int) $asignacion->id_plantilla_checada)
+            ->where('id_portal', (int) $employee->id_portal)
+            ->where('id_cliente', (int) $employee->id_cliente)->where('activo', 1)->exists();
+    }
+
+    private function asignacionSolicitud(object $employee, string $inicio, string $fin): object
+    {
+        $resolver = app(ChecadorHorarioResolverService::class);
+        $portal = (int) $employee->id_portal; $cliente = (int) $employee->id_cliente; $id = (int) $employee->id;
+        $desde = Carbon::parse($inicio); $hasta = Carbon::parse($fin);
+        $actual = $resolver->asignacionVigenteAhora($portal, $cliente, $id);
+        $a = $resolver->asignacionEnFecha($portal, $cliente, $id, $desde);
+        if (!$a || !$actual || (int)$a->id_plantilla_checada !== (int)$actual->id_plantilla_checada
+            || !$this->politicaActiva($employee, $a)
+            || ($a->fecha_fin !== null && substr((string)$a->fecha_fin, 0, 10) < $hasta->toDateString())) {
+            throw ValidationException::withMessages(['fechaInicio' => 'La politica vigente no cubre todo el periodo solicitado. Consulta a Recursos Humanos.']);
+        }
+        $conflicto = DB::connection('portal_main')->table('checador_asignaciones')
+            ->where('id_portal', $portal)->where('id_cliente', $cliente)->where('id_empleado', $id)
+            ->where('activa', 1)->where('id_plantilla_checada', '<>', (int)$a->id_plantilla_checada)
+            ->where('prioridad', '>=', (int)$a->prioridad)->where('fecha_inicio', '<=', $hasta->toDateString())
+            ->where(fn ($q) => $q->whereNull('fecha_fin')->orWhere('fecha_fin', '>=', $desde->toDateString()))->exists();
+        if ($conflicto) {
+            throw ValidationException::withMessages(['fechaInicio' => 'El periodo incluye un cambio o conflicto de politica. Consulta a Recursos Humanos.']);
+        }
+        return $a;
+    }
+
     public function contexto(Request $request)
     {
         $conn = 'portal_main';
@@ -403,17 +458,10 @@ class EmpleadoIncidenciasController extends Controller
         $idPortal   = (int) $employee->id_portal;
         $idCliente  = (int) $employee->id_cliente;
 
-        $asignacion = DB::connection($conn)
-            ->table('checador_asignaciones')
-            ->where('id_portal', $idPortal)
-            ->where('id_cliente', $idCliente)
-            ->where('id_empleado', $idEmpleado)
-            ->where('activa', 1)
-            ->orderByDesc('prioridad')
-            ->orderByDesc('id')
-            ->first();
+        $asignacion = app(ChecadorHorarioResolverService::class)
+            ->asignacionVigenteAhora($idPortal, $idCliente, $idEmpleado);
 
-        if (! $asignacion) {
+        if (! $asignacion || !$this->politicaActiva($employee, $asignacion)) {
             return response()->json([
                 'ok'   => true,
                 'data' => [
@@ -424,10 +472,14 @@ class EmpleadoIncidenciasController extends Controller
         }
 
         $tipoEventoIds = DB::connection($conn)
-            ->table('checador_checada_plantilla_aprobadores')
-            ->where('id_plantilla', (int) $asignacion->id_plantilla_checada)
-            ->where('activo', 1)
-            ->pluck('tipo_evento_id')
+            ->table('checador_checada_plantilla_aprobadores as pa')
+            ->leftJoin('empleados as e', 'e.id', '=', 'pa.id_empleado_aprobador')
+            ->where('pa.id_plantilla', (int) $asignacion->id_plantilla_checada)
+            ->where('pa.activo', 1)
+            ->get(['pa.tipo_evento_id', 'e.id_portal as aprobador_portal', 'e.status as aprobador_status', 'e.eliminado as aprobador_eliminado'])
+            ->groupBy('tipo_evento_id')->filter(fn ($grupo) => $grupo->every(fn ($a) =>
+                (int)$a->aprobador_portal === $idPortal && (int)$a->aprobador_status === 1 && (int)$a->aprobador_eliminado === 0))
+            ->keys()
             ->unique()
             ->values();
 
@@ -451,7 +503,9 @@ class EmpleadoIncidenciasController extends Controller
             ->table('checador_checada_plantilla_aprobadores as pa')
             ->join('empleados as e', 'e.id', '=', 'pa.id_empleado_aprobador')
             ->where('pa.id_plantilla', (int) $asignacion->id_plantilla_checada)
-            ->where('pa.activo', 1)
+            ->where('pa.activo', 1)->where('e.id_portal', $idPortal)->where('e.status', 1)
+            ->where(fn ($q) => $q->whereNull('e.eliminado')->orWhere('e.eliminado', 0))
+            ->whereIn('pa.tipo_evento_id', $eventos->pluck('id'))
             ->select([
                 'pa.id',
                 'pa.tipo_evento_id',

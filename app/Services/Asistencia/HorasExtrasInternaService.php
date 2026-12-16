@@ -2,7 +2,6 @@
 
 namespace App\Services\Asistencia;
 
-use App\Services\Empleados\Configuracion\AsignacionesHorasExtrasService;
 use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Support\Facades\DB;
@@ -52,36 +51,6 @@ final class HorasExtrasInternaService
         if (!$db->table('empleados')->where('id', $employee)->where('id_portal', $portal)
             ->where('id_cliente', $client)->where('eliminado', 0)->lockForUpdate()->first(['id'])) {
             throw ValidationException::withMessages(["eventos.{$index}.colaboradorId" => 'El colaborador no esta disponible en esta sucursal.']);
-        }
-        $start = $interval['fecha'] . ' ' . $interval['hora_inicio'];
-        $end = $interval['fecha_fin'] . ' ' . $interval['hora_fin'];
-        $previous = (new DateTimeImmutable($interval['fecha'], new DateTimeZone('UTC')))->modify('-1 day')->format('Y-m-d');
-        // Include previous-day authorizations that could cross midnight. Current reads avoid a stale transaction snapshot.
-        $rows = $db->table('calendario_eventos as e')
-            ->leftJoin('checador_evento_detalles as d', function ($join) {
-                $join->on('d.id_evento', '=', 'e.id')->where('d.tipo_operativo', '=', 'horas_extra');
-            })
-            ->where('e.id_empleado', $employee)->where('e.id_tipo', 9)->where('e.eliminado', 0)
-            ->whereNotIn('e.estado_aprobacion', ['rechazado','cancelado'])
-            ->when($excludeEvent !== null, fn ($q) => $q->where('e.id', '<>', $excludeEvent))
-            ->where('e.inicio', '<=', $interval['fecha_fin'])->where('e.fin', '>=', $previous)
-            ->lockForUpdate()->get(['e.id','e.inicio','e.fin','d.fecha','d.hora_inicio','d.hora_fin']);
-        foreach ($rows as $row) {
-            if (!$row->fecha || !$row->hora_inicio || !$row->hora_fin) {
-                // Legacy event without a structured interval: no implicit conversion or duplicate authorization.
-                $conflict = $row->fin >= $interval['fecha'] && $row->inicio <= $interval['fecha_fin'];
-            } else {
-                $otherStart = $row->fecha . ' ' . $row->hora_inicio;
-                $otherEndDate = $row->fecha;
-                if ($row->hora_fin <= $row->hora_inicio) {
-                    $otherEndDate = (new DateTimeImmutable($row->fecha, new DateTimeZone('UTC')))->modify('+1 day')->format('Y-m-d');
-                }
-                $otherEnd = $otherEndDate . ' ' . $row->hora_fin;
-                $conflict = $start < $otherEnd && $otherStart < $end;
-            }
-            if ($conflict) {
-                throw ValidationException::withMessages(["eventos.{$index}.hora_inicio" => 'Existe otro evento de horas extras coincidente o sin intervalo definido. Revisalo antes de autorizar.']);
-            }
         }
         $interval['politicas_aplicadas'] = $this->validarPoliticas($portal, $client, $employee, $interval, $index, $excludeEvent);
         return $interval;
@@ -136,7 +105,7 @@ final class HorasExtrasInternaService
         }
         foreach ($requested as $day => $minutes) {
             $policy = $policies[$day] ?? null;
-            if (!$policy) $fail("No hay una politica de horas extras vigente para {$day}. Configurala en Empleados.");
+            if (!$policy) $fail("No hay una politica de horas extras vigente para {$day}. Configura la politica de asistencia del colaborador.");
             if ($policy->modo !== 'manual' || (int) $policy->requiere_autorizacion !== 1) {
                 $fail("La politica de horas extras no permite esta autorizacion para {$day}.");
             }
@@ -165,58 +134,7 @@ final class HorasExtrasInternaService
 
     private function validarPoliticas(int $portal, int $client, int $employee, array $interval, int $index, ?int $excludeEvent): array
     {
-        $requested = self::minutosPorDia($interval);
-        $resolver = app(AsignacionesHorasExtrasService::class);
-        $policies = $applied = [];
-        $from = $to = null;
-        foreach ($requested as $day => $minutes) {
-            $resolved = $resolver->resolverEnFecha($portal, $client, $employee, $day, true);
-            if ($resolved['conflicto']) {
-                throw ValidationException::withMessages(["eventos.{$index}.hora_fin" => "La politica asignada no es compatible o no esta disponible para {$day}."]);
-            }
-            $policy = $resolved['politica'];
-            if (!$policy || $policy->modo !== 'manual' || (int) $policy->requiere_autorizacion !== 1) {
-                self::comprobarLimites([$day => $minutes], [], [$day => $policy], $index);
-            }
-            $policies[$day] = $policy;
-            $assignment = $resolved['origen'] === 'individual' ? $resolved['individual'] : $resolved['sucursal'];
-            $applied[$day] = ['id_politica' => (int) $policy->id, 'codigo' => $policy->codigo,
-                'id_asignacion' => (int) $assignment->id, 'origen' => $resolved['origen']];
-            [$ws, $we, $ms, $me] = self::periodos($day);
-            $from = min($from ?? $ws, $ws, $ms);
-            $to = max($to ?? $we, $we, $me);
-        }
-        $previous = (new DateTimeImmutable($from, new DateTimeZone('UTC')))->modify('-1 day')->format('Y-m-d');
-        // Solo autorizaciones activas de Interna, incluyendo las ya evaluadas o pagadas.
-        // Se excluye el propio evento al editar. El bloqueo del empleado ya esta adquirido.
-        $rows = DB::connection('portal_main')->table('calendario_eventos as e')
-            ->join('checador_evento_detalles as d', 'd.id_evento', '=', 'e.id')
-            ->where('e.id_portal', $portal)->where('e.id_cliente', $client)->where('e.id_empleado', $employee)
-            ->where('e.id_tipo', 9)->where('e.eliminado', 0)->where('e.estado_aprobacion', 'aprobado')
-            ->where('d.tipo_operativo', 'horas_extra')
-            ->where('e.inicio', '<=', $to)->where('e.fin', '>=', $previous)
-            ->when($excludeEvent !== null, fn ($q) => $q->where('e.id', '<>', $excludeEvent))
-            ->lockForUpdate()->get(['e.id','e.inicio','e.fin','d.fecha','d.hora_inicio','d.hora_fin','d.minutos_aprobados','d.metadata']);
-        $existing = $seen = [];
-        foreach ($rows as $row) {
-            $metadata = json_decode((string) $row->metadata, true);
-            if (($metadata['registrado_desde'] ?? null) !== 'comunicacion_interna') continue;
-            try {
-                if (isset($seen[$row->id]) || $row->fecha !== $row->inicio || ($metadata['fecha_fin'] ?? null) !== $row->fin) {
-                    throw new \InvalidArgumentException('Detalle inconsistente.');
-                }
-                $seen[$row->id] = true;
-                $days = self::minutosPorDia(['fecha' => $row->fecha, 'fecha_fin' => $row->fin,
-                    'hora_inicio' => $row->hora_inicio, 'hora_fin' => $row->hora_fin, 'minutos_aprobados' => $row->minutos_aprobados]);
-            } catch (\InvalidArgumentException $e) {
-                throw ValidationException::withMessages(["eventos.{$index}.hora_fin" => "Revisa la autorizacion previa {$row->id}: su detalle es inconsistente."]);
-            }
-            foreach ($days as $day => $minutes) {
-                if ($day >= $from && $day <= $to) $existing[$day] = ($existing[$day] ?? 0) + $minutes;
-            }
-        }
-        self::comprobarLimites($requested, $existing, $policies, $index);
-        return $applied;
+        return app(LimitesHorasExtrasService::class)->validar($portal, $client, $employee, $interval, $index, $excludeEvent);
     }
 
     public function guardarDetalle(int $event, int $admin, array $interval): void

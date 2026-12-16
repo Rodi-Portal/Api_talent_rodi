@@ -9,6 +9,7 @@ use App\Services\Checador\ChecadaRegistroService;
 use App\Services\Checador\ChecadaValidationService;
 use App\Services\Checador\ChecadorQrValidationService;
 use App\Services\Checador\ChecadorRegularizacionService;
+use App\Services\Checador\ChecadorHorarioResolverService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -26,15 +27,8 @@ class EmpleadoChecadorController extends Controller
         $idPortal   = (int) $empleado->id_portal;
         $idCliente  = (int) $empleado->id_cliente;
 
-        $asignacion = DB::connection('portal_main')
-            ->table('checador_asignaciones')
-            ->where('id_portal', $idPortal)
-            ->where('id_cliente', $idCliente)
-            ->where('id_empleado', $idEmpleado)
-            ->where('activa', 1)
-            ->orderByDesc('prioridad')
-            ->orderByDesc('id')
-            ->first();
+        $asignacion = app(ChecadorHorarioResolverService::class)
+            ->asignacionVigenteAhora($idPortal, $idCliente, $idEmpleado);
 
         $plantilla = null;
 
@@ -192,6 +186,7 @@ class EmpleadoChecadorController extends Controller
                 'horarios'               => $horarios,
                 'ultima_checada'         => $ultimaChecada,
                 'movimientos_permitidos' => $movimientosPermitidos,
+                'ventanas_checadas' => $asignacion && $plantilla ? app(\App\Services\Checador\ReglasLaboralesService::class)->ventanas($asignacion) : null,
             ],
         ]);
     }
@@ -212,15 +207,8 @@ class EmpleadoChecadorController extends Controller
         $idPortal   = (int) $empleado->id_portal;
         $idCliente  = (int) $empleado->id_cliente;
 
-        $asignacion = DB::connection('portal_main')
-            ->table('checador_asignaciones')
-            ->where('id_portal', $idPortal)
-            ->where('id_cliente', $idCliente)
-            ->where('id_empleado', $idEmpleado)
-            ->where('activa', 1)
-            ->orderByDesc('prioridad')
-            ->orderByDesc('id')
-            ->first();
+        $asignacion = app(ChecadorHorarioResolverService::class)
+            ->asignacionVigenteAhora($idPortal, $idCliente, $idEmpleado);
 
         $timezoneOperativo = config('app.timezone', 'UTC');
 
@@ -348,8 +336,8 @@ class EmpleadoChecadorController extends Controller
 
             'check_time'       => 'required|date',
 
-            'latitud'          => 'nullable|numeric',
-            'longitud'         => 'nullable|numeric',
+            'latitud'          => 'nullable|numeric|between:-90,90',
+            'longitud'         => 'nullable|numeric|between:-180,180',
             'precision_metros' => 'nullable|numeric',
 
             'qr_token'         => 'nullable|string',
@@ -378,15 +366,8 @@ class EmpleadoChecadorController extends Controller
         $idPortal   = (int) $empleado->id_portal;
         $idCliente  = (int) $empleado->id_cliente;
 
-        $asignacion = DB::connection('portal_main')
-            ->table('checador_asignaciones')
-            ->where('id_portal', $idPortal)
-            ->where('id_cliente', $idCliente)
-            ->where('id_empleado', $idEmpleado)
-            ->where('activa', 1)
-            ->orderByDesc('prioridad')
-            ->orderByDesc('id')
-            ->first();
+        $asignacion = app(ChecadorHorarioResolverService::class)
+            ->asignacionVigenteAhora($idPortal, $idCliente, $idEmpleado);
 
         if (! $asignacion) {
             return response()->json([
@@ -562,93 +543,99 @@ class EmpleadoChecadorController extends Controller
             ], 422);
         }
 
-        $ubicacionesPermitidas = DB::connection('portal_main')
-            ->table('checador_checada_plantilla_ubicaciones as pu')
-            ->join('checador_ubicaciones as u', 'u.id', '=', 'pu.id_ubicacion')
-            ->where('pu.id_plantilla', (int) $plantilla->id)
-            ->where('pu.activo', 1)
-            ->where('u.activa', 1)
-            ->select([
-                'u.id',
-                'u.nombre',
-                'u.tipo_zona',
-                'u.latitud',
-                'u.longitud',
-                'u.radio_metros',
-                'u.polygon_json',
-                'pu.obligatorio',
-            ])
-            ->get();
+        $ubicacionDetectada = null;
+        $distanciaDetectada = null;
+        $estatusValidacion = 'valida';
+        $observacionGeocerca = null;
+        if (!in_array($request->metodo, ['gps','libre'], true)) {
+            $ubicacionesPermitidas = DB::connection('portal_main')
+                ->table('checador_checada_plantilla_ubicaciones as pu')
+                ->join('checador_ubicaciones as u', 'u.id', '=', 'pu.id_ubicacion')
+                ->where('pu.id_plantilla', (int) $plantilla->id)
+                ->where('pu.activo', 1)
+                ->where('u.activa', 1)
+                ->select([
+                    'u.id',
+                    'u.nombre',
+                    'u.tipo_zona',
+                    'u.latitud',
+                    'u.longitud',
+                    'u.radio_metros',
+                    'u.polygon_json',
+                    'pu.obligatorio',
+                ])
+                ->get();
 
-        $ubicacionDetectada  = null;
-        $distanciaDetectada  = null;
-        $estaDentroGeocerca  = false;
-        $ubicacionMasCercana = null;
-        $distanciaMenor      = null;
+            $ubicacionDetectada  = null;
+            $distanciaDetectada  = null;
+            $estaDentroGeocerca  = false;
+            $ubicacionMasCercana = null;
+            $distanciaMenor      = null;
 
-        foreach ($ubicacionesPermitidas as $ubicacion) {
+            foreach ($ubicacionesPermitidas as $ubicacion) {
 
-            if ($ubicacion->tipo_zona !== 'circle') {
-                continue;
+                if ($ubicacion->tipo_zona !== 'circle') {
+                    continue;
+                }
+
+                if (
+                    $ubicacion->latitud === null ||
+                    $ubicacion->longitud === null ||
+                    $ubicacion->radio_metros === null
+                ) {
+                    continue;
+                }
+                $distancia = $this->calcularDistanciaMetros(
+                    (float) $request->latitud,
+                    (float) $request->longitud,
+                    (float) $ubicacion->latitud,
+                    (float) $ubicacion->longitud
+                );
+
+                if ($distanciaMenor === null || $distancia < $distanciaMenor) {
+                    $distanciaMenor      = $distancia;
+                    $ubicacionMasCercana = $ubicacion;
+                }
+
+                if ($distancia <= (float) $ubicacion->radio_metros) {
+                    $estaDentroGeocerca = true;
+
+                    $ubicacionDetectada = $ubicacion;
+
+                    $distanciaDetectada = round($distancia, 2);
+
+                    break;
+                }
             }
+
+            if (! $estaDentroGeocerca && $distanciaMenor !== null) {
+                $distanciaDetectada = round($distanciaMenor, 2);
+                $ubicacionDetectada = $ubicacionMasCercana;
+            }
+
+            $estatusValidacion   = 'valida';
+            $observacionGeocerca = null;
 
             if (
-                $ubicacion->latitud === null ||
-                $ubicacion->longitud === null ||
-                $ubicacion->radio_metros === null
+                (int) $plantilla->requiere_ubicacion === 1 &&
+                ! $estaDentroGeocerca
             ) {
-                continue;
-            }
-            $distancia = $this->calcularDistanciaMetros(
-                (float) $request->latitud,
-                (float) $request->longitud,
-                (float) $ubicacion->latitud,
-                (float) $ubicacion->longitud
-            );
-
-            if ($distanciaMenor === null || $distancia < $distanciaMenor) {
-                $distanciaMenor      = $distancia;
-                $ubicacionMasCercana = $ubicacion;
-            }
-
-            if ($distancia <= (float) $ubicacion->radio_metros) {
-                $estaDentroGeocerca = true;
-
-                $ubicacionDetectada = $ubicacion;
-
-                $distanciaDetectada = round($distancia, 2);
-
-                break;
-            }
-        }
-
-        if (! $estaDentroGeocerca && $distanciaMenor !== null) {
-            $distanciaDetectada = round($distanciaMenor, 2);
-            $ubicacionDetectada = $ubicacionMasCercana;
-        }
-
-        $estatusValidacion   = 'valida';
-        $observacionGeocerca = null;
-
-        if (
-            (int) $plantilla->requiere_ubicacion === 1 &&
-            ! $estaDentroGeocerca
-        ) {
-            if ($plantillaPermiteLibre) {
-                $estatusValidacion   = 'advertida';
-                $observacionGeocerca = 'Checada registrada fuera de ubicación permitida. Permitida porque la plantilla permite checada libre.';
-            } elseif ($metodoRequiereGps && $plantilla->regla_fuera_ubicacion === 'bloquear') {
-                return response()->json([
-                    'ok'      => false,
-                    'code'    => 'outside_allowed_location',
-                    'message' => 'outside_allowed_location',
-                ], 422);
-            } elseif ($metodoRequiereGps && $plantilla->regla_fuera_ubicacion === 'advertir') {
-                $estatusValidacion   = 'advertida';
-                $observacionGeocerca = 'Checada registrada fuera de ubicación permitida.';
-            } elseif ($metodoRequiereGps && $plantilla->regla_fuera_ubicacion === 'permitir') {
-                $estatusValidacion   = 'valida';
-                $observacionGeocerca = 'Checada registrada fuera de ubicación permitida, permitida por regla de plantilla.';
+                if ($plantillaPermiteLibre) {
+                    $estatusValidacion   = 'advertida';
+                    $observacionGeocerca = 'Checada registrada fuera de ubicación permitida. Permitida porque la plantilla permite checada libre.';
+                } elseif ($metodoRequiereGps && $plantilla->regla_fuera_ubicacion === 'bloquear') {
+                    return response()->json([
+                        'ok'      => false,
+                        'code'    => 'outside_allowed_location',
+                        'message' => 'outside_allowed_location',
+                    ], 422);
+                } elseif ($metodoRequiereGps && $plantilla->regla_fuera_ubicacion === 'advertir') {
+                    $estatusValidacion   = 'advertida';
+                    $observacionGeocerca = 'Checada registrada fuera de ubicación permitida.';
+                } elseif ($metodoRequiereGps && $plantilla->regla_fuera_ubicacion === 'permitir') {
+                    $estatusValidacion   = 'valida';
+                    $observacionGeocerca = 'Checada registrada fuera de ubicación permitida, permitida por regla de plantilla.';
+                }
             }
         }
         $payloadValidacion = [
@@ -706,6 +693,7 @@ class EmpleadoChecadorController extends Controller
         $resultadoValidacion = $validationService->validar($payloadValidacion);
 
         if (! $resultadoValidacion['ok']) {
+            $this->registrarRechazoVentana($resultadoValidacion, $payloadValidacion);
             return response()->json(array_merge([
                 'ok'                 => false,
                 'code'               => $resultadoValidacion['code'] ?? null,
@@ -713,6 +701,10 @@ class EmpleadoChecadorController extends Controller
                 'estatus_validacion' => $resultadoValidacion['estatus_validacion'] ?? 'rechazada',
             ], $resultadoValidacion['extra'] ?? []), 422);
         }
+        if ((int) ($resultadoValidacion['id_asignacion'] ?? 0) !== (int) $asignacion->id) {
+            return response()->json(['ok'=>false, 'code'=>'attendance_assignment_changed', 'message'=>'attendance_assignment_changed'], 422);
+        }
+
         if ($resultadoQr !== null) {
             $resultadoValidacion['id_ubicacion'] =
                 $resultadoQr['id_ubicacion'];
@@ -885,7 +877,8 @@ class EmpleadoChecadorController extends Controller
                     ->lockForUpdate()
                     ->first();
 
-                if (! $asignacionBloqueada) {
+                if (! $asignacionBloqueada ||
+                    (int) (app(ChecadorHorarioResolverService::class)->asignacionEnFecha($idPortal, $idCliente, $idEmpleado, $fechaHora)->id ?? 0) !== (int) $asignacion->id) {
                     return [
                         'ok'      => false,
                         'code'    => 'attendance_assignment_changed',
@@ -960,6 +953,10 @@ class EmpleadoChecadorController extends Controller
          * Para QR, la ubicación válida es la contenida en el QR,
          * no cualquiera de las ubicaciones cercanas.
          */
+                if ((int) ($resultadoValidacionAtomica['id_asignacion'] ?? 0) !== (int) $asignacion->id) {
+                    return ['ok'=>false, 'code'=>'attendance_assignment_changed', 'message'=>'attendance_assignment_changed', 'status'=>422];
+                }
+
                 if ($resultadoQrAtomico !== null) {
                     $resultadoValidacionAtomica['id_ubicacion'] =
                         $resultadoQrAtomico['id_ubicacion'];
@@ -1030,6 +1027,31 @@ class EmpleadoChecadorController extends Controller
                     }
                 }
 
+                $excepcionVentana = $resultadoValidacionAtomica['excepcion_ventana'] ?? null;
+                if ($excepcionVentana) {
+                    // No confiar en metadata del dispositivo ni convertir evidencia en autorización.
+                    $metadata['excepcion_ventana'] = $excepcionVentana;
+                    $resultadoValidacionAtomica['estatus_validacion'] = 'advertida';
+                    $resultadoValidacionAtomica['motivo'] = $excepcionVentana['codigo'];
+                } else {
+                    unset($metadata['excepcion_ventana']);
+                }
+
+                unset($metadata['geocerca']);
+                if (in_array($request->metodo, ['gps','libre'], true)) {
+                    $metadata['geocerca'] = $resultadoValidacionAtomica['geocerca'];
+                    $metadata['metodo_solicitado'] = $request->metodo;
+                    $metadata['metodo'] = $resultadoValidacionAtomica['metodo_efectivo'];
+                    $payloadValidacion['metodo_validacion'] = $resultadoValidacionAtomica['metodo_efectivo'];
+                    if (!empty($resultadoValidacionAtomica['aviso_geocerca'])) {
+                        $resultadoValidacionAtomica['motivo'] .= ' | ' . $resultadoValidacionAtomica['aviso_geocerca'];
+                    } elseif (($resultadoValidacionAtomica['metodo_efectivo'] ?? null) === 'libre'
+                        && ($resultadoValidacionAtomica['geocerca']['dentro'] ?? null) === false) {
+                        // Evidencia informativa, no una advertencia de validacion.
+                        $resultadoValidacionAtomica['motivo'] .= ' | attendance_free_outside_geofence';
+                    }
+                }
+
                 $idChecada = $registroService->insertar(
                     $payloadValidacion,
                     $resultadoValidacionAtomica,
@@ -1047,11 +1069,14 @@ class EmpleadoChecadorController extends Controller
                     'ok'             => true,
                     'id_checada'     => $idChecada,
                     'faltas_creadas' => $faltasCreadas,
+                    'excepcion_ventana' => $excepcionVentana,
+                    'aviso_geocerca' => $resultadoValidacionAtomica['aviso_geocerca'] ?? null,
                 ];
             },
             3
         );
         if (! $resultadoAtomico['ok']) {
+            $this->registrarRechazoVentana($resultadoAtomico, $payloadValidacion);
             return response()->json(
                 array_merge([
                     'ok'                 => false,
@@ -1104,6 +1129,13 @@ class EmpleadoChecadorController extends Controller
         }
 
         $warnings = [];
+        if (!empty($resultadoAtomico['aviso_geocerca'])) {
+            $warnings[] = $resultadoAtomico['aviso_geocerca'];
+        }
+
+        if (!empty($resultadoAtomico['excepcion_ventana'])) {
+            $warnings[] = $resultadoAtomico['excepcion_ventana']['codigo'];
+        }
 
         if (! empty($observacionGeocerca)) {
             $warnings[] = $observacionGeocerca;
@@ -1808,15 +1840,9 @@ class EmpleadoChecadorController extends Controller
             ], 401);
         }
 
-        $asignacion = DB::connection('portal_main')
-            ->table('checador_asignaciones')
-            ->where('id_portal', (int) $empleado->id_portal)
-            ->where('id_cliente', (int) $empleado->id_cliente)
-            ->where('id_empleado', (int) $empleado->id)
-            ->where('activa', 1)
-            ->orderByDesc('prioridad')
-            ->orderByDesc('id')
-            ->first();
+        $asignacion = app(ChecadorHorarioResolverService::class)->asignacionVigenteAhora(
+            (int) $empleado->id_portal, (int) $empleado->id_cliente, (int) $empleado->id
+        );
 
         if (! $asignacion || empty($asignacion->id_plantilla_horario)) {
             return response()->json([
@@ -1877,6 +1903,31 @@ class EmpleadoChecadorController extends Controller
                 'horario'  => $horario,
                 'detalles' => $detalles,
             ],
+        ]);
+    }
+
+    /** Evidencia tecnica de intentos rechazados, separada del historial de asistencia. */
+    private function registrarRechazoVentana(array $resultado, array $data): void
+    {
+        $codigo = $resultado['code'] ?? null;
+        if (!in_array($codigo, ['attendance_entry_before_window', 'attendance_exit_after_window'], true)) {
+            return;
+        }
+        $ventana = $resultado['extra']['ventana_checadas'] ?? [];
+        // No registrar coordenadas, tokens QR, imagenes ni metadata enviada por el dispositivo.
+        \Illuminate\Support\Facades\Log::warning('attendance_window_rejected', [
+            'id_portal' => (int) $data['id_portal'],
+            'id_cliente' => (int) $data['id_cliente'],
+            'id_empleado' => (int) $data['id_empleado'],
+            'id_politica' => $ventana['id_politica'] ?? null,
+            'fecha_jornada' => $ventana['fecha_jornada'] ?? null,
+            'hora_real_servidor' => $data['check_time'],
+            'timezone' => $data['timezone'] ?? null,
+            'limite' => $ventana['limite'] ?? null,
+            'tipo' => $data['tipo'],
+            'metodo_solicitado' => $data['metodo'],
+            'codigo' => $codigo,
+            'horas_extra_autorizadas' => false,
         ]);
     }
 }

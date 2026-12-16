@@ -163,6 +163,7 @@ class AccesosController extends Controller
                     'c.distancia_metros',
                     'c.precision_metros',
                     'c.observacion',
+                    'c.metadata',
                 ])
                 ->selectRaw(
                     'ROW_NUMBER() OVER (
@@ -373,10 +374,20 @@ class AccesosController extends Controller
                 fn($eventos) => $eventos->first()
             );
 
+        // Optional operational summary: a failure must not break the existing access list.
+        try {
+            $saldosExtra = app(\App\Services\Asistencia\DisponibilidadHorasExtrasService::class)
+                ->paraListado($idPortal, $empleados);
+        } catch (\Throwable $exception) {
+            report($exception);
+            $saldosExtra = [];
+        }
+
         $data = $empleados->map(function ($item) use (
             $eventosHoy,
             $tareasHoyPorEmpleado,
-            $ultimasChecadasHoy
+            $ultimasChecadasHoy,
+            $saldosExtra
         ) {
             $nombreCompleto = trim(collect([
                 $item->nombre,
@@ -410,6 +421,8 @@ class AccesosController extends Controller
             $ultimaChecada = $ultimasChecadasHoy->get(
                 (int) $item->id
             );
+            $geocerca = $ultimaChecada ? (json_decode((string)$ultimaChecada->metadata, true)['geocerca'] ?? null) : null;
+            $coordenadas = $ultimaChecada && \App\Services\Checador\GeocercaRegistroService::coordenadasValidas($ultimaChecada->latitud, $ultimaChecada->longitud);
             $eventoHoy = $eventosHoy->get(
                 (int) $item->id
             );
@@ -488,6 +501,7 @@ class AccesosController extends Controller
                 ->select([
                     'h.id',
                     'h.nombre',
+                    'h.timezone',
                 ])
                 ->orderByDesc('a.fecha_inicio')
                 ->first();
@@ -514,17 +528,17 @@ class AccesosController extends Controller
                     })->values();
             }
 
-            $diasLabora = $horarioDetalles
-                ->filter(fn($dia) => $dia['labora'])
-                ->values();
-
             $horarioResumen = null;
-
-            if ($diasLabora->isNotEmpty()) {
-                $primerDia = $diasLabora->first();
-                $ultimoDia = $diasLabora->last();
-
-                $horarioResumen = $primerDia['hora_entrada'] . ' - ' . $primerDia['hora_salida'];
+            if ($asignacionHorario && $asignacionHorario->timezone) {
+                try {
+                    $diaActual = (int) now($asignacionHorario->timezone)->dayOfWeek;
+                    $detalleHoy = $horarioDetalles->firstWhere('dia_semana', $diaActual);
+                    if ($detalleHoy && $detalleHoy['labora'] && $detalleHoy['hora_entrada'] && $detalleHoy['hora_salida']) {
+                        $horarioResumen = $detalleHoy['hora_entrada'] . ' - ' . $detalleHoy['hora_salida'];
+                    }
+                } catch (\Exception $e) {
+                    // No mostrar el horario de otro dia si la zona es incompatible.
+                }
             }
             return [
 
@@ -569,7 +583,12 @@ class AccesosController extends Controller
                 'evento_color'                         => $eventoHoy?->tipo_color,
                 'evento_inicio'                        => $eventoHoy?->inicio,
                 'evento_fin'                           => $eventoHoy?->fin,
+                'horas_extras_disponibilidad'          => $saldosExtra[(int)$item->id] ?? ['estado'=>'no_disponible'],
                 'ultima_checada'                       => $ultimaChecada?->check_time,
+                'ultima_checada_latitud'               => $coordenadas ? (float)$ultimaChecada->latitud : null,
+                'ultima_checada_longitud'              => $coordenadas ? (float)$ultimaChecada->longitud : null,
+                'ultima_checada_id_ubicacion'           => $ultimaChecada?->id_ubicacion,
+                'ultima_checada_fuera_geocerca'        => is_bool($geocerca['dentro'] ?? null) ? !$geocerca['dentro'] : null,
                 'ultima_checada_tipo'                  => $ultimaChecada?->tipo,
                 'ultima_checada_clase'                 => $ultimaChecada?->clase,
 

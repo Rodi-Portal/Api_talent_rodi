@@ -126,12 +126,7 @@ class EmpleadoAprobacionesController extends Controller
         DB::connection($conn)->beginTransaction();
 
         try {
-            $aprobacion = DB::connection($conn)
-                ->table('checador_evento_aprobaciones')
-                ->where('id', $id)
-                ->where('id_empleado_aprobador', (int) $employee->id)
-                ->lockForUpdate()
-                ->first();
+            $aprobacion = $this->bloquearRespuesta($id, $employee);
 
             if (! $aprobacion) {
                 DB::connection($conn)->rollBack();
@@ -183,13 +178,45 @@ class EmpleadoAprobacionesController extends Controller
         } catch (\Throwable $e) {
             DB::connection($conn)->rollBack();
 
+            report($e);
             return response()->json([
                 'ok'      => false,
                 'message' => 'No fue posible aprobar la solicitud.',
-                'error'   => $e->getMessage(),
             ], 500);
         }
     }
+    /** Serializar las respuestas por colaborador y evento, no por cada aprobador. */
+    private function bloquearRespuesta(int $id, object $actor): ?object
+    {
+        $db = DB::connection('portal_main');
+        $candidate = $db->table('checador_evento_aprobaciones as a')
+            ->join('calendario_eventos as e', 'e.id', '=', 'a.id_evento')
+            ->where('a.id', $id)->where('a.id_empleado_aprobador', (int)$actor->id)
+            ->where('a.id_portal', (int)$actor->id_portal)
+            ->whereColumn('a.id_portal', 'e.id_portal')->whereColumn('a.id_cliente', 'e.id_cliente')
+            ->whereColumn('a.tipo_evento_id', 'e.id_tipo')
+            ->first(['e.id as evento_id', 'e.id_empleado', 'e.id_portal', 'e.id_cliente']);
+        if (!$candidate) return null;
+        $employee = $db->table('empleados')->where('id', (int)$candidate->id_empleado)
+            ->where('id_portal', (int)$candidate->id_portal)->lockForUpdate()->first(['id']);
+        if (!$employee) throw new \DomainException('No se encontro el colaborador del evento.');
+        $event = $db->table('calendario_eventos')->where('id', (int)$candidate->evento_id)
+            ->where('id_portal', (int)$candidate->id_portal)->where('id_cliente', (int)$candidate->id_cliente)
+            ->where('id_empleado', (int)$candidate->id_empleado)->lockForUpdate()->first();
+        if (!$event || (int)$event->eliminado !== 0 || $event->estado_aprobacion !== 'pendiente'
+            || (int)$event->requiere_aprobacion !== 1) {
+            throw new \DomainException('La solicitud ya no esta pendiente de aprobacion.');
+        }
+        $active = $db->table('empleados')->where('id', (int)$actor->id)->where('id_portal', (int)$event->id_portal)
+            ->where('status', 1)->where(fn($q) => $q->whereNull('eliminado')->orWhere('eliminado', 0))
+            ->sharedLock()->first(['id']);
+        if (!$active) throw new \DomainException('El aprobador ya no esta activo.');
+        return $db->table('checador_evento_aprobaciones')->where('id', $id)
+            ->where('id_evento', (int)$event->id)->where('id_portal', (int)$event->id_portal)
+            ->where('id_cliente', (int)$event->id_cliente)->where('tipo_evento_id', (int)$event->id_tipo)
+            ->where('id_empleado_aprobador', (int)$actor->id)->lockForUpdate()->first();
+    }
+
     private function recalcularEstadoEvento(int $eventoId): void
     {
         $conn = 'portal_main';
@@ -216,10 +243,14 @@ class EmpleadoAprobacionesController extends Controller
         $aprobaciones = DB::connection($conn)
             ->table('checador_evento_aprobaciones')
             ->where('id_evento', $eventoId)
+            ->lockForUpdate()
             ->get();
 
-        if ($aprobaciones->isEmpty()) {
-            return;
+        if ($aprobaciones->isEmpty() || $estadoAnterior !== 'pendiente' || (int)$evento->eliminado !== 0
+            || $aprobaciones->contains(fn($a) => (int)$a->id_portal !== (int)$evento->id_portal
+                || (int)$a->id_cliente !== (int)$evento->id_cliente || (int)$a->tipo_evento_id !== (int)$evento->id_tipo
+                || !in_array($a->estatus, ['pendiente','aprobado','rechazado'], true))) {
+            throw new \DomainException('La cadena de aprobacion requiere revision.');
         }
 
         $hayRechazada = $aprobaciones->contains(function ($item) {
@@ -250,6 +281,25 @@ class EmpleadoAprobacionesController extends Controller
     | Únicamente se descuentan cuando el evento cambia por primera vez
     | de un estado distinto de aprobado a aprobado.
     */
+        if ((int)$evento->id_tipo === 9 && $estadoAprobacion === 'aprobado') {
+            $details = DB::connection($conn)->table('checador_evento_detalles')
+                ->where('id_evento', $eventoId)->lockForUpdate()->get();
+            $d = $details->first();
+            if ($details->count() !== 1 || $d->tipo_operativo !== 'horas_extra'
+                || $d->modo_aprobacion !== 'flujo_aprobadores' || (int)$d->minutos_detectados <= 0
+                || (int)$d->minutos_aprobados !== 0 || (int)$d->minutos_pagables !== 0) {
+                throw new \DomainException('Las horas extra requieren un intervalo y minutos pendientes validos.');
+            }
+            try {
+                $reservation = (object)array_merge((array)$d, [
+                    'inicio'=>$evento->inicio, 'fin'=>$evento->fin, 'estado_aprobacion'=>'pendiente',
+                ]);
+                \App\Services\Asistencia\LimitesHorasExtrasService::minutosExistentes($reservation);
+            } catch (\InvalidArgumentException $e) {
+                throw new \DomainException('El intervalo de horas extra requiere revision.');
+            }
+        }
+
         $esVacaciones = (int) $evento->id_tipo === 1;
 
         $transicionaAAprobado =
@@ -310,7 +360,7 @@ class EmpleadoAprobacionesController extends Controller
             ->where('id_evento', $eventoId)
             ->first();
 
-        if (! $detalle) {
+        if (!$detalle || (int)$evento->id_tipo !== 9 || $detalle->tipo_operativo !== 'horas_extra') {
             return;
         }
 
@@ -375,12 +425,7 @@ class EmpleadoAprobacionesController extends Controller
         DB::connection($conn)->beginTransaction();
 
         try {
-            $aprobacion = DB::connection($conn)
-                ->table('checador_evento_aprobaciones')
-                ->where('id', $id)
-                ->where('id_empleado_aprobador', (int) $employee->id)
-                ->lockForUpdate()
-                ->first();
+            $aprobacion = $this->bloquearRespuesta($id, $employee);
 
             if (! $aprobacion) {
                 DB::connection($conn)->rollBack();
@@ -419,13 +464,15 @@ class EmpleadoAprobacionesController extends Controller
                 'message' => 'Solicitud rechazada correctamente.',
             ]);
 
+        } catch (\DomainException $e) {
+            DB::connection($conn)->rollBack();
+            return response()->json(['ok'=>false, 'message'=>$e->getMessage()], 422);
         } catch (\Throwable $e) {
             DB::connection($conn)->rollBack();
-
+            report($e);
             return response()->json([
                 'ok'      => false,
                 'message' => 'No fue posible rechazar la solicitud.',
-                'error'   => $e->getMessage(),
             ], 500);
         }
     }
@@ -505,11 +552,15 @@ class EmpleadoAprobacionesController extends Controller
             ])
             ->get();
 
-        $response = $items->map(function ($item) {
+        $extras = \App\Services\Asistencia\DetalleHorasExtraLectura::porEventos(
+            $items->filter(fn ($item) => (int) $item->id_tipo === 9)->pluck('evento_id')
+        );
+        $response = $items->map(function ($item) use ($extras) {
             return [
                 'aprobacion_id'     => $item->id,
                 'evento_id'         => $item->evento_id,
                 'tipo_evento_id'    => $item->id_tipo,
+                'detalle'           => $extras[$item->evento_id] ?? null,
 
                 'tipo_evento'       => [
                     'nombre' => $item->tipo_nombre,
@@ -648,11 +699,15 @@ class EmpleadoAprobacionesController extends Controller
             ->orderByDesc('ce.created_at')
             ->get();
 
-        $response = $items->map(function ($item) {
+        $extras = \App\Services\Asistencia\DetalleHorasExtraLectura::porEventos(
+            $items->filter(fn ($item) => (int) $item->id_tipo === 9)->pluck('id')
+        );
+        $response = $items->map(function ($item) use ($extras) {
             return [
                 'id'             => $item->id,
 
                 'tipo_evento_id' => $item->id_tipo,
+                'detalle'           => $extras[$item->id] ?? null,
 
                 'tipo_evento'    => [
                     'nombre' => $item->tipo_nombre,

@@ -10,6 +10,23 @@ class ChecadorHorasExtraService
     public function registrar(array $data, object $employee): array
     {
         return DB::connection('portal_main')->transaction(function () use ($data, $employee) {
+            $portal=(int)$data['id_portal']; $client=(int)$data['id_cliente']; $id=(int)$employee->id;
+            if (!DB::connection('portal_main')->table('empleados')->where('id',$id)->where('id_portal',$portal)
+                ->where('id_cliente',$client)->where(fn($q)=>$q->whereNull('eliminado')->orWhere('eliminado',0))->lockForUpdate()->first(['id'])) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['id_empleado'=>'El colaborador no esta disponible en esta sucursal.']);
+            }
+            if (!in_array($data['modo_aprobacion'] ?? null, ['directa_admin','flujo_aprobadores'], true)) {
+                throw new \DomainException('Modo de autorizacion no valido.');
+            }
+            // Validar el intervalo incluso durante la transicion de politicas antiguas.
+            \App\Services\Asistencia\LimitesHorasExtrasService::intervalo360($data);
+            $politicasAplicadas = app(\App\Services\Asistencia\LimitesHorasExtrasService::class)->validar360($portal,$client,$id,$data);
+            $solicitudPropia = ($data['registrado_por'] ?? null) === 'empleado';
+            if ($solicitudPropia && ($data['modo_aprobacion'] !== 'flujo_aprobadores'
+                || (int)($data['registrado_por_empleado_id']??0) !== $id || !empty($data['auto_aprobar_solicitante'])
+                || !$politicasAplicadas)) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['tipo_evento_id'=>'La solicitud requiere una politica de horas extra vinculada y aprobacion expresa.']);
+            }
             $estadoAprobacion = $data['modo_aprobacion'] === 'directa_admin'
                 ? 'aprobado'
                 : 'pendiente';
@@ -34,7 +51,7 @@ class ChecadorHorasExtraService
                     'dias_evento'         => 1,
                     'descripcion'         => $data['descripcion'] ?? null,
                     'id_tipo'             => self::TIPO_HORAS_EXTRA,
-                    'estado'              => 2,
+                    'estado'              => $estadoAprobacion === 'aprobado' ? 2 : 1,
                     'estado_aprobacion'   => $estadoAprobacion,
                     'origen_evento'       => $data['origen_evento'] ?? 'manual',
                     'requiere_aprobacion' => $requiereAprobacion,
@@ -80,7 +97,7 @@ class ChecadorHorasExtraService
                         'registrado_por'             => $data['registrado_por'] ?? 'admin',
                         'registrado_desde'           => $data['registrado_desde'] ?? 'comunicacion360',
                         'registrado_por_empleado_id' => $data['registrado_por_empleado_id'] ?? null,
-                    ]),
+                    ] + ($politicasAplicadas ? ['politicas_aplicadas'=>$politicasAplicadas] : [])),
                     'created_at'                     => now(),
                     'updated_at'                     => now(),
                 ]);
@@ -116,8 +133,32 @@ class ChecadorHorasExtraService
                     ->orderBy('id')
                     ->get();
 
-                if ($aprobadores->isEmpty()) {
-                    throw new \Exception('No hay aprobadores configurados para horas extra en la plantilla del empleado.');
+                $policyActive = DB::connection('portal_main')->table('checador_checada_plantillas')
+                    ->where('id', (int)$asignacion->id_plantilla_checada)->where('id_portal', $portal)
+                    ->where('id_cliente', $client)->where('activo', 1)->exists();
+                $ids = $aprobadores->pluck('id_empleado_aprobador')->map(fn($v)=>(int)$v)->unique()->values();
+                $valid = DB::connection('portal_main')->table('empleados')->whereIn('id', $ids)
+                    ->where('id_portal', $portal)->where('status', 1)
+                    ->where(fn($q)=>$q->whereNull('eliminado')->orWhere('eliminado',0))->count();
+                if (!$policyActive || $ids->isEmpty() || $valid !== $ids->count()) {
+                    throw new \DomainException('Revisa los aprobadores activos de la politica de horas extra.');
+                }
+                if ($solicitudPropia && $ids->contains($id)) {
+                    throw new \DomainException('La cadena incluye al propio solicitante. Revisa los aprobadores con Recursos Humanos.');
+                }
+                // La solicitud de un aprobador debe corresponder a la asignacion efectiva,
+                // incluso si la politica cambio desde la consulta inicial del controlador.
+                if (($data['registrado_por'] ?? null) === 'empleado_aprobador') {
+                    $actor = (int) ($data['registrado_por_empleado_id'] ?? 0);
+                    $autorizado = $actor > 0 && $aprobadores->contains(fn ($a) => (int)$a->id_empleado_aprobador === $actor)
+                        && DB::connection('portal_main')->table('empleados')->where('id', $actor)
+                            ->where('id_portal', $portal)->where('status', 1)
+                            ->where(fn ($q) => $q->whereNull('eliminado')->orWhere('eliminado', 0))->exists()
+                        && DB::connection('portal_main')->table('checador_checada_plantillas')->where('id', (int)$asignacion->id_plantilla_checada)
+                            ->where('id_portal', $portal)->where('id_cliente', $client)->where('activo', 1)->exists();
+                    if (!$autorizado || (int)($data['solicitante_empleado_id'] ?? 0) !== $actor) {
+                        throw \Illuminate\Validation\ValidationException::withMessages(['id_empleado' => 'La politica vigente no autoriza a este aprobador.']);
+                    }
                 }
 
                 foreach ($aprobadores as $aprobador) {
@@ -177,6 +218,7 @@ class ChecadorHorasExtraService
             ->where('evento.id_portal', $idPortal)
             ->where('evento.id_empleado', $idEmpleado)
             ->whereDate('detalle.fecha', $fecha)
+            ->where('evento.eliminado', 0)
             ->where('evento.estado_aprobacion', 'aprobado')
             ->where('detalle.tipo_operativo', 'horas_extra')
             ->where('detalle.impacta_asistencia', 1)

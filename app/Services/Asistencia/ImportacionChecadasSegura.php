@@ -39,9 +39,25 @@ class ImportacionChecadasSegura
 
     public function empleadosConAsignacion(string $conn, int $portal, int $cliente): array
     {
-        return array_fill_keys(DB::connection($conn)->table('checador_asignaciones')
-            ->where('id_portal', $portal)->where('id_cliente', $cliente)
-            ->distinct()->pluck('id_empleado')->all(), true);
+        // Una política laboral sin métodos no habilita el registro móvil.
+        // Mantener la protección para cualquier configuración de registro existente
+        // o evidencia previa no importada. El evaluador legado sigue protegido.
+        return array_fill_keys(DB::connection($conn)->table('checador_asignaciones as a')
+            ->where('a.id_portal', $portal)->where('a.id_cliente', $cliente)
+            ->where(function ($q) {
+                $q->whereNull('a.id_plantilla_checada')
+                    ->orWhereNotExists(function ($p) {
+                        $p->selectRaw('1')->from('checador_checada_plantillas as p')
+                            ->whereColumn('p.id','a.id_plantilla_checada')->whereColumn('p.id_portal','a.id_portal')->whereColumn('p.id_cliente','a.id_cliente');
+                    })
+                    ->orWhereExists(function ($m) {
+                        $m->selectRaw('1')->from('checador_checada_plantilla_metodos as m')->whereColumn('m.id_plantilla','a.id_plantilla_checada');
+                    })
+                    ->orWhereExists(function ($c) {
+                        $c->selectRaw('1')->from('checadas as c')->whereColumn('c.id_portal','a.id_portal')->whereColumn('c.id_cliente','a.id_cliente')->whereColumn('c.id_empleado','a.id_empleado')
+                            ->where(fn($w)=>$w->whereNotNull('c.id_asignacion')->orWhereNotNull('c.metodo_validacion')->orWhereNull('c.origen')->orWhereNotIn('c.origen',['csv','excel']));
+                    });
+            })->distinct()->pluck('a.id_empleado')->all(), true);
     }
 
     private function clasificar(iterable $existentes, array $datos): string
