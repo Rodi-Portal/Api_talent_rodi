@@ -827,6 +827,8 @@ Route::middleware(['api'])->group(function () {
                 ->whereNumber('id')->middleware(['admin.permission:comunicacion.politicas_asistencia.ver','admin.permission:comunicacion.politicas_asistencia.editar']);
             Route::post('/compartidas/catalogo/{id}/asignaciones', [ChecadorAsignacionController::class, 'asignarCompartida'])
                 ->whereNumber('id')->middleware(['admin.permission:comunicacion.politicas_asistencia.ver','admin.permission:comunicacion.politicas_asistencia.editar']);
+            Route::post('/compartidas/catalogo/{id}/confirmacion-historica', [\App\Http\Controllers\Comunicacion\ConfirmacionHorarioCompartidoController::class, 'store'])
+                ->whereNumber('id')->middleware(['admin.permission:comunicacion.politicas_asistencia.ver','admin.permission:comunicacion.politicas_asistencia.editar']);
             Route::get('/compartidas/catalogo/{id}/reglas', [\App\Http\Controllers\Comunicacion\ReglasCompartidasController::class, 'show'])
                 ->whereNumber('id')->middleware('admin.permission:comunicacion.politicas_asistencia.ver');
             Route::put('/compartidas/catalogo/{id}/reglas', [\App\Http\Controllers\Comunicacion\ReglasCompartidasController::class, 'update'])

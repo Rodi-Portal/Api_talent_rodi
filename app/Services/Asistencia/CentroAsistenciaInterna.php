@@ -70,7 +70,15 @@ final class CentroAsistenciaInterna
             $id=(int)$e->id; $intervalos=array_merge($porEmpleado[0]??[],$porEmpleado[$id]??[]);
             $asignacionesMiPortal=$legacyPorEmpleado->get($id,collect());
             $resolver=function(string $fecha,array $movimientos)use($intervalos,$id,$portal,$cliente,$historico,$asignacionesMiPortal,$snapshots,$versiones,$zonaAudit){
-                $interno=EvaluadorJornadaInterna::horario($intervalos,$id,$fecha);
+                // La confirmación administrativa de archivo no sustituye evidencia de otros canales.
+                $aplicables=$intervalos;
+                if (!EvaluadorJornadaInterna::archivoOriginal($movimientos)) {
+                    $aplicables=array_values(array_filter($intervalos,static function($a){
+                        $h=json_decode($a['horario_json'],true);
+                        return ($h['confirmacion_compartida']['version']??null)!==1;
+                    }));
+                }
+                $interno=EvaluadorJornadaInterna::horario($aplicables,$id,$fecha);
                 $referencia=$historico->resolver($portal,$cliente,$id,collect($movimientos)->map(fn($m)=>(object)$m),$asignacionesMiPortal);
                 return HorarioMiPortalReferencia::resolver($interno,$referencia,$asignacionesMiPortal->all(),$snapshots,$id,$fecha,$versiones,$movimientos,$zonaAudit);
             };
