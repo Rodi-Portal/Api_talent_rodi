@@ -167,6 +167,14 @@ class EmpleadoChecadorController extends Controller
             ->first();
 
         $movimientosPermitidos = $this->resolverMovimientosPermitidos($ultimaChecada, $horarios);
+        if ($ultimaChecada && $ultimaChecada->tipo === 'out' && $horarioAsignado
+            && app(ChecadaValidationService::class)->jornadaDiurnaCerrada([
+                'id_portal' => $idPortal,
+                'id_cliente' => $idCliente,
+                'id_empleado' => $idEmpleado,
+            ], (int) $horarioAsignado->id, Carbon::now($timezoneOperativo))) {
+            $movimientosPermitidos = [];
+        }
         return response()->json([
             'ok'      => true,
             'message' => 'Contexto de checador obtenido correctamente.',

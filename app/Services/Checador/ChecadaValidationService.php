@@ -42,6 +42,26 @@ class ChecadaValidationService
                 'motivo'             => 'non_working_day',
             ];
         }
+        $esJornadaDiurnaUnica = false;
+        if (($data['tipo'] ?? 'in') === 'in' || ($data['clase'] ?? 'work') === 'work') {
+            $esJornadaDiurnaUnica = $this->esJornadaDiurnaUnica($horario, $fechaJornada, $now);
+        }
+
+        // Una salida laboral cierra el turno diurno unico, no un descanso.
+        // Se ejecuta tambien en la validacion atomica anterior al INSERT.
+        if (($data['tipo'] ?? 'in') === 'in' && $esJornadaDiurnaUnica
+            && $this->tieneCierreLaboral($data, $fechaJornada, $now)) {
+            return [
+                'ok' => false,
+                'id_asignacion' => $asignacion->id,
+                'estatus_validacion' => 'rechazada',
+                // Conservar la clave traducida por los clientes ya publicados.
+                'code' => 'checkin_already_registered',
+                'motivo' => 'checkin_already_registered',
+                'extra' => ['jornada_finalizada' => true],
+            ];
+        }
+
         $validacionSecuencia = $this->validarSecuenciaChecada(
             $data,
             $now,
@@ -56,7 +76,8 @@ class ChecadaValidationService
             $horario,
             $now,
             $data['tipo'] ?? 'in',
-            $data
+            $data,
+            $esJornadaDiurnaUnica
         );
         if (! $validacionHorario['ok']) {
             return array_merge($validacionHorario, [
@@ -151,6 +172,63 @@ class ChecadaValidationService
         ];
     }
 
+    /** Consulta de solo lectura para ofrecer los mismos movimientos en MiPortal. */
+    public function jornadaDiurnaCerrada(array $scope, int $idHorario, Carbon $checkTime): bool
+    {
+        $aplicable = $this->resolverHorarioAplicable($idHorario, $checkTime);
+        $horario = $aplicable['horario'];
+        $fecha = $aplicable['fecha_jornada'];
+
+        return $this->esJornadaDiurnaUnica($horario, $fecha, $checkTime)
+            && $this->tieneCierreLaboral($scope, $fecha, $checkTime);
+    }
+
+    private function esJornadaDiurnaUnica($horario, Carbon $fechaJornada, Carbon $checkTime): bool
+    {
+        // No cambiar la semantica de turnos multiples ni nocturnos sin pruebas especificas.
+        if (!$horario || (int) $horario->labora !== 1
+            || empty($horario->hora_entrada) || empty($horario->hora_salida)
+            || $horario->hora_salida <= $horario->hora_entrada
+            || $fechaJornada->toDateString() !== $checkTime->toDateString()) {
+            return false;
+        }
+
+        return (int) DB::connection('portal_main')->table('checador_horario_detalles')
+            ->where('id_plantilla', (int) $horario->id_plantilla)
+            ->where('dia_semana', (int) $fechaJornada->dayOfWeek)
+            ->where('labora', 1)
+            ->count() === 1;
+    }
+
+    private function tieneCierreLaboral(array $scope, Carbon $fechaJornada, Carbon $checkTime): bool
+    {
+        $base = DB::connection('portal_main')->table('checadas')
+            ->where('id_portal', (int) $scope['id_portal'])
+            ->where('id_cliente', (int) $scope['id_cliente'])
+            ->where('id_empleado', (int) $scope['id_empleado'])
+            ->where('clase', 'work')
+            ->whereIn('estatus_validacion', ['valida', 'advertida'])
+            ->where('check_time', '>=', $fechaJornada->toDateString() . ' 00:00:00')
+            ->where('check_time', '<=', $checkTime->format('Y-m-d H:i:s'));
+
+        $ultimo = (clone $base)->orderByDesc('check_time')->orderByDesc('id')
+            ->first(['id', 'tipo', 'check_time']);
+
+        if (!$ultimo || $ultimo->tipo !== 'out') {
+            return false;
+        }
+
+        // Exigir una entrada del mismo dia antes del cierre evita confundir
+        // una salida nocturna anterior o una salida huerfana con un turno cerrado.
+        return $base->where('tipo', 'in')
+            ->where(function ($q) use ($ultimo) {
+                $q->where('check_time', '<', $ultimo->check_time)
+                    ->orWhere(function ($q) use ($ultimo) {
+                        $q->where('check_time', $ultimo->check_time)->where('id', '<', $ultimo->id);
+                    });
+            })->exists();
+    }
+
     private function obtenerAsignacionActiva(
         int $idPortal,
         int $idCliente,
@@ -216,7 +294,7 @@ class ChecadaValidationService
 
         return $fechaActual;
     }
-    private function validarHorario($horario, Carbon $checkTime, string $tipo, array $data): array
+    private function validarHorario($horario, Carbon $checkTime, string $tipo, array $data, bool $esJornadaDiurnaUnica = false): array
     {
         if (! in_array($tipo, ['in', 'out'], true)) {
             return [
@@ -316,7 +394,7 @@ class ChecadaValidationService
             $margenSalidaFinalMin     = 60;
             $inicioVentanaSalidaFinal = $horaSalida->copy()->subMinutes($margenSalidaFinalMin);
 
-            if ($checkTime->gte($inicioVentanaSalidaFinal)) {
+            if ($esJornadaDiurnaUnica || $checkTime->gte($inicioVentanaSalidaFinal)) {
                 return [
                     'ok'                 => true,
                     'estatus_validacion' => 'valida',
